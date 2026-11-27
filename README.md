@@ -52,6 +52,18 @@ For AI coding agents: the Claude Code hook and the `repo-guard-sandbox` skill li
 
 **Read [MANUAL.md](MANUAL.md)**: why, the manual way step by step, the automated way, the hook way, what to do when something cannot be checked, all caveats and limitations, and all sources.
 
+## Manual steps after install (not done by any installer)
+
+1. **VS Code and Cursor settings**: stop tasks that run by themselves when a folder opens, and keep Workspace Trust on. In each editor: Cmd/Ctrl+Shift+P → *Preferences: Open User Settings (JSON)* → add
+   ```json
+   "task.allowAutomaticTasks": "off",
+   "security.workspace.trust.enabled": true
+   ```
+   → save. Step by step, with checks and file locations: [MANUAL.md §3.8](MANUAL.md#38-editor-settings-vs-code-and-cursor).
+2. **GitHub CLI login** (for the GitHub lookup and force-push protection): `gh auth login`.
+3. **Force-push protection**, when you decide: `repo-guard protect-repos` (status), then `--apply`.
+4. **Open a new terminal** so the git/gh shortcuts load.
+
 ## Tests
 
 `tests/make-fixtures.sh <folder>` builds four throwaway test repositories with harmless planted markers (bad, odd, clean, sandbox-bad). Expected: bad → 2, odd → 1, clean → 0, `repo-guard sandbox <folder>/sandbox-bad` → 2.

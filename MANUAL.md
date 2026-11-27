@@ -189,16 +189,40 @@ Limits: GitHub has no account-wide setting for personal accounts (one ruleset pe
 
 What you lose: **nothing you normally use.** Tasks still run when you start them; only tasks that start **by themselves** when a folder opens are stopped. Workspace Trust asks once per new folder "Do you trust the authors?"; until you say yes, tasks, debugging and some extensions are paused in that folder only.
 
+**This step is manual on every system: no installer does it.** Why: the editors' settings file may contain comments and your own settings, and the editor rewrites it while it is open; an automatic edit could break it. It takes two minutes, once per editor.
+
 Steps (do it in VS Code, then the same in Cursor, which is built on VS Code):
-1. Press **Cmd+Shift+P** (Windows and Linux: **Ctrl+Shift+P**).
-2. Type **Preferences: Open User Settings (JSON)** and press Enter.
-3. Inside the outer `{ }`, add (put a comma after the line before, if needed):
+1. Open the editor.
+2. Press **Cmd+Shift+P** (Windows and Linux: **Ctrl+Shift+P**).
+3. Type **Preferences: Open User Settings (JSON)** and press Enter. A file named `settings.json` opens.
+4. Look for `task.allowAutomaticTasks` and `security.workspace.trust.enabled` in it (Cmd+F / Ctrl+F).
+   - If a line is already there: change only its value to the value below.
+   - If not: add the line inside the outer `{ }`.
    ```json
    "task.allowAutomaticTasks": "off",
    "security.workspace.trust.enabled": true
    ```
-4. Save (**Cmd+S**; Windows and Linux: **Ctrl+S**).
-5. When you open an unknown folder, choose **"No, I don't trust the authors"** (Restricted Mode) until you have checked it.
+   Every line except the last needs a comma at its end. If the file was empty, it must look like this:
+   ```json
+   {
+     "task.allowAutomaticTasks": "off",
+     "security.workspace.trust.enabled": true
+   }
+   ```
+5. Save (**Cmd+S**; Windows and Linux: **Ctrl+S**). If the editor underlines something in red, a comma is missing or extra: fix it and save again.
+6. Check: open Settings (**Cmd+,** / **Ctrl+,**), search `allowAutomaticTasks`: it shows **off**. Search `workspace trust enabled`: it is ticked.
+7. Repeat steps 1–6 in Cursor.
+8. From now on, when you open an unknown folder, choose **"No, I don't trust the authors"** (Restricted Mode) until you have checked it (`repo-guard scan <folder>`).
+
+Where the file is, if you prefer to edit it directly (close the editor first):
+
+| | VS Code | Cursor |
+|---|---|---|
+| macOS | `~/Library/Application Support/Code/User/settings.json` | `~/Library/Application Support/Cursor/User/settings.json` |
+| Linux | `~/.config/Code/User/settings.json` | `~/.config/Cursor/User/settings.json` |
+| Windows | `%APPDATA%\Code\User\settings.json` | `%APPDATA%\Cursor\User\settings.json` |
+
+Undo: delete the two lines, or set `"task.allowAutomaticTasks": "on"`.
 
 ## 4. The automated way: repo-guard
 
@@ -252,6 +276,8 @@ The weekly scan uses a **systemd user timer** (check: `systemctl --user list-tim
 3. Open a new PowerShell (or Git Bash) window.
 
 On Windows the installer writes `~\bin\repo-guard.cmd` (for PowerShell and cmd) and `~/bin/repo-guard` (for Git Bash), and adds `~\bin` to your user PATH. The shortcuts go into your PowerShell profiles. If PowerShell blocks profile scripts on your computer (execution policy `Restricted`, the Windows default), the installer tells you; allowing your own local scripts is your decision: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+
+**After the installer, on every system, by hand:** the VS Code / Cursor settings (§3.8; no installer changes editor settings), and, when you decide, force-push protection (`repo-guard protect-repos --apply`, §4.7).
 
 Optional on every system: OSV-Scanner for wider package checks (https://google.github.io/osv-scanner/installation/; macOS: `brew install osv-scanner`).
 
