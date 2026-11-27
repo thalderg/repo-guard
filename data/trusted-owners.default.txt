@@ -1,0 +1,16 @@
+# Trusted GitHub owners: the full scan still runs; only the "use the sandbox" reminder is skipped.
+# Exact login names, one per line. Look-alikes (anthropic, anthropics-ai) are NOT trusted.
+thalderg
+anthropics
+openai
+google
+microsoft
+n8n-io
+nodejs
+python
+vercel
+docker
+github
+huggingface
+ollama
+modelcontextprotocol

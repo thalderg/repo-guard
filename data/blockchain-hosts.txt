@@ -1,0 +1,13 @@
+# Public blockchain services PolinRider reads its server address from (advisory, 27 Nov 2026).
+# Normal in a crypto project; odd in anything else.
+1rpc.io
+eth.drpc.org
+ethereum-rpc.publicnode.com
+ethereum.publicnode.com
+eth-mainnet.public.blastapi.io
+api.ethplorer.io
+eth.blockscout.com
+api.trongrid.io
+fullnode.mainnet.aptoslabs.com
+bsc-dataseed.binance.org
+bsc-rpc.publicnode.com

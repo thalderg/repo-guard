@@ -1,0 +1,1137 @@
+#!/usr/bin/env python3
+"""repo-guard: check a repository or a package BEFORE it reaches your machine.
+
+One tool for people, shell shortcuts and LLM hooks. Every check is plain code: no AI decides.
+
+Exit codes (the same everywhere):
+  0  clean      nothing known-bad, nothing odd
+  1  odd        something unusual was found: a person decides (a sandbox test is recommended)
+  2  known bad  matches a known malware campaign or a flagged package: blocked
+  3  error      the check could not run: treat it as "do not proceed"
+
+Commands (repo-guard <command> --help for details):
+  scan <url|owner/repo|path>   lookup, then clone and read it inside a container
+  clone-check <git clone args> used by the git/gh shortcuts before a real clone
+  check-command "<shell cmd>"  used by LLM hooks: finds clones and package installs in a command
+  sandbox <url|path>           runs the repo's own code in a throwaway container and reports what it does
+  machine-scan                 checks this Mac for PolinRider leftovers (weekly job)
+  trust / untrust / trusted    the trusted-owner list
+  protect-repos                block force-pushes on the default branch of your GitHub repos
+  force-push-window <repo>     owner only: open a short, logged force-push window on one repo
+  update-lists                 refresh the known-bad lists
+"""
+import argparse
+import csv
+import datetime
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = ROOT / "data"
+STATE = Path(os.environ.get("REPO_GUARD_HOME", str(Path.home() / ".repo-guard")))
+CACHE, QUAR, REPORTS = STATE / "cache", STATE / "quarantine", STATE / "reports"
+TRUSTED = STATE / "trusted-owners.txt"
+ALERTS = Path(os.environ.get("REPO_GUARD_ALERTS", str(Path.home() / "security-alerts.log")))
+SCAN_IMAGE, SANDBOX_IMAGE = "repo-guard-scan", "repo-guard-sandbox"
+RULESET_NAME = "repo-guard: no force-push or deletion on the default branch"
+OSM = "https://raw.githubusercontent.com/OpenSourceMalware/PolinRider/main/"
+OSM_LISTS = ["polinrider-compromised-repos-july10.csv", "polinrider-master-2026-04-11.csv",
+             "polinrider-compromised-owners-july10.csv", "polinrider-users-2026-04-11.csv"]
+LEVEL_WORD = {0: "CLEAN", 1: "ODD", 2: "KNOWN BAD", 3: "ERROR"}
+LEVEL_ICON = {0: "✅", 1: "⚠️ ", 2: "⛔", 3: "❓"}
+
+# PolinRider markers (OpenSourceMalware scanner + ThreatDefence advisory of 27 Nov 2026).
+# Split so that this file is not itself flagged by scanners that search for the same strings.
+JS_SIGS = ['("rmcej%' + 'otb%",2857687)', "global['!']='8-27" + "0-2';var _$_1e42="]
+HIDDEN_AFTER_BLANKS = r";[[:blank:]]{200,}[^[:space:]]"
+PY_LOADER = re.compile("0x3b1574417524c11a" + "7403c4b232cacbb320ccebc6|getAddressTransactions|eth_getTransactionByHash", re.I)
+PY_IMPORT = re.compile(r"^import utils\.(net|clients|http_session|transport|session)\b", re.M)
+PUSH_SCRIPTS = {"temp_auto_push.bat", "config.bat", "branch_structure.json"}
+FAKE_FONT_NAME = re.compile(r"(^|/)fa-(solid|brands?)[^/]*\.(woff2?|ttf|otf|llf|lkf|lfk|orc)$", re.I)
+ODD_FONT_EXT = {"llf", "lkf", "lfk", "orc"}
+FONT_EXT = {"woff", "woff2", "ttf", "otf", "eot"}
+FONT_MAGIC = (b"wOFF", b"wOF2", b"\x00\x01\x00\x00", b"true", b"OTTO", b"ttcf")
+NODE_HOOK = re.compile(r"^node (api\.js|init) &&")
+LIFECYCLE = ("preinstall", "install", "postinstall", "prepare")
+PIPE_TO_SHELL = re.compile(r"(curl|wget)[^\n|]{0,300}\|\s*(sudo\s+)?(ba|z)?sh\b|\biex\s*\(|Invoke-Expression|powershell[^\n]{0,40}-enc", re.I)
+DECODE_EXEC = re.compile(r"eval\s*\(\s*(atob|Buffer\.from|unescape)|new Function\s*\([^)]{0,40}(atob|Buffer\.from)|exec\s*\(\s*(base64\.b64decode|compile\s*\(\s*base64)|child_process[^\n]{0,200}detached\s*:\s*true", re.I)
+BASE64_BLOB = re.compile(r"[A-Za-z0-9+/]{1500,}={0,2}")
+SOURCE_EXT = {"js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "sh", "bash", "zsh", "ps1", "rb", "php", "go"}
+DOC_EXT = {"md", "markdown", "txt", "rst", ""}
+BINARY_EXT = {"exe", "dll", "so", "dylib", "scr", "msi", "pkg", "dmg", "bin", "com", "bat", "cmd", "vbs"}
+BINARY_MAGIC = (b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+SKIP_DIRS = {".git"}
+GENERATED_DIRS = {"node_modules", "dist", "build", "vendor", ".next", "out", "coverage"}
+MAX_FILE = 2_000_000
+
+
+# ---------------------------------------------------------------- small helpers
+def finding(level, rule, where, why, fix=None):
+    f = {"level": level, "rule": rule, "where": where, "why": why}
+    if fix:
+        f["fix"] = fix  # for "could not check" (3): what you can do about it
+    return f
+
+
+def clone_failure(stderr):
+    """Why a download failed, in plain words, and what you can do about it."""
+    s = stderr.lower()
+    if "could not read username" in s or "authentication failed" in s or "repository not found" in s or "terminal prompts disabled" in s:
+        return ("the repository is private, needs a login, or does not exist (repo-guard downloads WITHOUT your GitHub login, on purpose)",
+                "check the spelling; for a private repo you trust (yours or your team's), clone it yourself into a folder you do not open yet, then run: repo-guard scan <that folder>")
+    if "could not resolve host" in s or "network is unreachable" in s or "connection refused" in s:
+        return ("no internet connection, or the host name is wrong", "check your connection and the URL, then run the same command again")
+    if "timed out" in s or "timeout" in s:
+        return ("the download timed out (slow network or a very large repository)",
+                "run it again; for a very large repository clone it yourself into a folder you do not open, then run: repo-guard scan <that folder>")
+    if "no space left" in s:
+        return ("Docker ran out of disk space", "free disk space for Docker in Docker Desktop (Settings > Resources), then run it again")
+    return ("the download failed: " + (stderr.strip().splitlines() or ["unknown error"])[-1][:200],
+            "run the same command again; if it keeps failing, run it with --keep and read the message above")
+
+
+def read_list(path):
+    if not path.exists():
+        return []
+    return [l.strip() for l in path.read_text().splitlines() if l.strip() and not l.startswith("#")]
+
+
+def run(cmd, timeout=600, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+
+
+def http_json(url, data=None, timeout=20):
+    req = urllib.request.Request(url, data=json.dumps(data).encode() if data else None,
+                                 headers={"User-Agent": "repo-guard", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def gh_api(path):
+    """GitHub API through the gh CLI when it is logged in (higher limits), else anonymous."""
+    if shutil.which("gh"):
+        r = run(["gh", "api", path], timeout=60)
+        if r.returncode == 0:
+            return json.loads(r.stdout or "null")
+        if "Not Found" in r.stderr or "HTTP 404" in r.stderr:
+            return None
+    try:
+        return http_json("https://api.github.com/" + path.lstrip("/"))
+    except urllib.error.HTTPError as e:
+        return None if e.code == 404 else {"__error__": f"GitHub API {e.code}"}
+    except Exception as e:  # network down
+        return {"__error__": str(e)}
+
+
+def parse_github(spec):
+    """owner/repo from a GitHub URL, an ssh address, github:owner/repo or owner/repo."""
+    s = spec.strip()
+    m = re.match(r"^(?:git\+)?(?:https?://|ssh://git@|git://)?(?:www\.)?github\.com[/:]([^/\s]+)/([^/\s#?]+?)(?:\.git)?(?:[/#?].*)?$", s) \
+        or re.match(r"^git@github\.com:([^/\s]+)/([^/\s]+?)(?:\.git)?$", s) \
+        or re.match(r"^github:([^/\s]+)/([^/\s#]+)", s) \
+        or re.match(r"^([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$", s)
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def clone_url(spec):
+    owner, repo = parse_github(spec)
+    if owner and not re.match(r"^(https?|ssh|git)://|^git@", spec):
+        return f"https://github.com/{owner}/{repo}.git"
+    return spec
+
+
+def trusted_owners():
+    if not TRUSTED.exists():
+        STATE.mkdir(parents=True, exist_ok=True)
+        shutil.copy(DATA / "trusted-owners.default.txt", TRUSTED)
+    return {o.lower() for o in read_list(TRUSTED)}
+
+
+def docker_ok():
+    return shutil.which("docker") and run(["docker", "info"], timeout=30).returncode == 0
+
+
+def ensure_image(name, dockerfile):
+    if run(["docker", "image", "inspect", name], timeout=30).returncode == 0:
+        return True
+    print(f"Building the {name} container image (first use only)...", file=sys.stderr)
+    r = run(["docker", "build", "-q", "-t", name, "-f", str(ROOT / "docker" / dockerfile), str(ROOT / "docker")], timeout=1200)
+    if r.returncode:
+        print(r.stderr[-2000:], file=sys.stderr)
+    return r.returncode == 0
+
+
+# ---------------------------------------------------------------- stage 1: lookup, nothing downloaded
+def known_bad_lists(refresh=False):
+    """Repos and owners listed as infected by OpenSourceMalware, cached for a day."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    repos, owners = {}, {}
+    for name in OSM_LISTS:
+        f = CACHE / name
+        if refresh or not f.exists() or time.time() - f.stat().st_mtime > 86400:
+            try:
+                req = urllib.request.Request(OSM + name, headers={"User-Agent": "repo-guard"})
+                f.write_bytes(urllib.request.urlopen(req, timeout=30).read())
+            except Exception:
+                pass
+        if not f.exists():
+            continue
+        for row in csv.DictReader(io.StringIO(f.read_text(errors="ignore"))):
+            r = (row.get("Repository") or row.get("repository") or "").strip().lower()
+            o = (row.get("User/Org") or row.get("Owner") or row.get("owner") or "").strip().lower()
+            if r:
+                repos[r] = name
+            if o:
+                owners[o] = name
+            for a in re.split(r"[;|]", row.get("Affected Repos") or ""):
+                if a.strip():
+                    repos[a.strip().lower()] = name
+    return repos, owners
+
+
+def stage_lookup(owner, repo):
+    out, meta = [], {"owner": owner, "repo": repo}
+    repos, owners = known_bad_lists()
+    full = f"{owner}/{repo}".lower()
+    if full in repos:
+        out.append(finding(2, "listed-infected", full, f"listed as infected by PolinRider in OpenSourceMalware's list {repos[full]}"))
+    elif owner.lower() in owners:
+        out.append(finding(1, "owner-listed", owner, f"this owner had other repositories infected by PolinRider ({owners[owner.lower()]})"))
+    info = gh_api(f"repos/{owner}/{repo}")
+    if info is None:
+        out.append(finding(3, "not-found", full, "the repository was not found on GitHub (private, deleted or a typo)",
+                           "check the spelling; for a private repo you trust, clone it yourself into a folder you do not open yet, then run: repo-guard scan <that folder>"))
+        return out, meta
+    if "__error__" in info:
+        out.append(finding(0, "api", full, f"GitHub lookup skipped: {info['__error__']}"))
+        return out, meta
+    meta.update(default_branch=info.get("default_branch"), stars=info.get("stargazers_count"),
+                created=info.get("created_at"), pushed=info.get("pushed_at"), fork=info.get("fork"))
+    user = gh_api(f"users/{owner}") or {}
+    created = user.get("created_at")
+    if created:
+        age = (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(created.replace("Z", "+00:00"))).days
+        meta["owner_age_days"] = age
+        if age < 60:
+            out.append(finding(1, "new-account", owner, f"the owner account is only {age} days old (fake recruiters and look-alikes use new accounts)"))
+    tree = gh_api(f"repos/{owner}/{repo}/git/trees/{meta['default_branch']}?recursive=1") or {}
+    for t in tree.get("tree", []) if isinstance(tree, dict) else []:
+        p = t.get("path", "")
+        base = p.rsplit("/", 1)[-1]
+        if base in PUSH_SCRIPTS:
+            out.append(finding(2, "push-script", p, "PolinRider's self-spreading push script is in the repository"))
+        elif FAKE_FONT_NAME.search(p) or base.rsplit(".", 1)[-1].lower() in ODD_FONT_EXT:
+            out.append(finding(1, "font-name", p, "a file named like the fake fonts PolinRider uses; its content is checked next"))
+    pushes = gh_api(f"repos/{owner}/{repo}/activity?activity_type=force_push&time_period=month&per_page=100")
+    if isinstance(pushes, list) and pushes:
+        out.append(finding(1, "force-push", f"{len(pushes)} in the last month",
+                           f"history was rewritten {len(pushes)} time(s) in the last month (PolinRider hides its commits this way; also normal for some owners)"))
+    return out, meta
+
+
+# ---------------------------------------------------------------- stage 2: content checks (run INSIDE the container)
+def is_text(b):
+    return b"\x00" not in b[:8000]
+
+
+def ext_of(name):
+    return name.rsplit(".", 1)[-1].lower() if "." in name else ""
+
+
+def generated(rel):
+    parts = rel.split("/")
+    return any(p in GENERATED_DIRS for p in parts) or ".min." in parts[-1] or parts[-1].endswith(".map")
+
+
+def inner_scan(repo_dir, deep=False):
+    repo_dir = Path(repo_dir)
+    out, files = [], 0
+    hosts = read_list(DATA / "blockchain-hosts.txt")
+    for dirpath, dirnames, filenames in os.walk(repo_dir):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for fn in filenames:
+            p = Path(dirpath) / fn
+            rel = str(p.relative_to(repo_dir))
+            files += 1
+            if files > 60000:
+                out.append(finding(1, "too-big", str(repo_dir), "more than 60,000 files: only the first ones were read"))
+                return out
+            try:
+                if p.is_symlink() or p.stat().st_size > MAX_FILE:
+                    continue
+                b = p.read_bytes()
+            except OSError:
+                continue
+            e = ext_of(fn)
+            text = is_text(b)
+            t = b.decode("utf-8", "ignore") if text else ""
+            # fake fonts: a font file that is really code
+            if e in FONT_EXT | ODD_FONT_EXT or FAKE_FONT_NAME.search(rel):
+                if text and re.search(r"require\(|function|=>|eval\(|child_process|process\.", t):
+                    out.append(finding(2, "fake-font", rel, "a 'font' file that contains JavaScript: PolinRider runs it with Node.js"))
+                elif e in FONT_EXT and not b.startswith(FONT_MAGIC):
+                    out.append(finding(1, "font-not-font", rel, "a font file that does not start like a font"))
+            if fn in PUSH_SCRIPTS:
+                out.append(finding(2, "push-script", rel, "PolinRider's self-spreading push script"))
+            if not text:
+                if e in BINARY_EXT or b.startswith(BINARY_MAGIC):
+                    out.append(finding(1, "binary", rel, "a program file (not source code) inside a source repository: it cannot be reviewed"))
+                continue
+            if any(s in t for s in JS_SIGS):
+                out.append(finding(2, "js-signature", rel, "contains the PolinRider loader signature"))
+            if fn == ".gitignore" and re.search(r"^config\.bat\s*$", t, re.M):
+                out.append(finding(2, "gitignore-config-bat", rel, "config.bat is hidden in .gitignore, a PolinRider trace"))
+            if e == "py":
+                if PY_LOADER.search(t):
+                    out.append(finding(2, "python-loader", rel, "Python code that reads a server address from Ethereum transactions (PolinRider's Python loader)"))
+                if PY_IMPORT.search(t):
+                    out.append(finding(1, "python-import", rel, "imports a utils module with a name the PolinRider Python loader uses; check that the module is genuine"))
+                if fn == "conftest.py" and "NamedTemporaryFile" in t:
+                    out.append(finding(1, "conftest", rel, "a pytest conftest.py that writes temporary files: PolinRider hides here because pytest runs it automatically"))
+            if fn == "package.json":
+                try:
+                    scripts = (json.loads(t).get("scripts") or {})
+                except Exception:
+                    scripts = {}
+                for k, v in scripts.items():
+                    if isinstance(v, str) and NODE_HOOK.search(v):
+                        out.append(finding(2, "node-hook", f"{rel} → {k}", f"the '{k}' script first runs '{v.split('&&')[0].strip()}' (PolinRider's start hook)"))
+                    elif k in LIFECYCLE and isinstance(v, str) and not ("husky" in v and k == "prepare"):
+                        out.append(finding(1, "install-script", f"{rel} → {k}", f"runs automatically on install: '{v[:120]}'"))
+            if rel.replace("\\", "/").endswith(".vscode/tasks.json") and re.search(r'"runOn"\s*:\s*"folderOpen"', t):
+                out.append(finding(1, "auto-task", rel, "an editor task that starts by itself when the folder is opened (a known way in for PolinRider)"))
+            if fn == ".gitmodules":
+                out.append(finding(1, "submodules", rel, "the repository pulls in other repositories (submodules); they were NOT downloaded or checked"))
+            if e in DOC_EXT and not t.startswith("#!") and PIPE_TO_SHELL.search(t):
+                m = PIPE_TO_SHELL.search(t)
+                out.append(finding(1, "pipe-to-shell", rel, f"the text tells you to run a downloaded script straight in a terminal: '{m.group(0)[:100]}'"))
+            if e in SOURCE_EXT or fn in ("init",):
+                if not deep and generated(rel):
+                    continue
+                if DECODE_EXEC.search(t):
+                    out.append(finding(1, "decode-exec", rel, "code that decodes hidden text and runs it, or starts a detached background process"))
+                if BASE64_BLOB.search(t):
+                    out.append(finding(1, "encoded-blob", rel, "a large encoded block inside source code (can hide a program)"))
+                longest = max((len(l) for l in t.splitlines()), default=0)
+                if longest > (1000 if deep else 3000):
+                    out.append(finding(1, "long-line", rel, f"a line {longest:,} characters long: code can hide off the right edge of the screen"))
+                hit = [h for h in hosts if h in t]
+                if hit:
+                    out.append(finding(1, "blockchain-call", rel, f"calls a public blockchain service ({', '.join(hit[:3])}): normal in a crypto project, odd anywhere else"))
+    # Hidden code and signatures on EVERY branch, plus the push scripts in history.
+    if (repo_dir / ".git").exists():
+        g = ["git", "-c", "safe.directory=*", "-C", str(repo_dir)]
+        refs = run(g + ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"]).stdout.split()
+        if refs:
+            r = run(g + ["grep", "-I", "-l", "-E", HIDDEN_AFTER_BLANKS] + refs + ["--", "*.js", "*.mjs", "*.cjs", "*.ts", "*.py", "init"])
+            for line in r.stdout.splitlines()[:20]:
+                out.append(finding(2, "hidden-code", line, "code hidden after 200+ spaces on one line (PolinRider pushes it off the screen)"))
+            for sig in JS_SIGS:
+                r = run(g + ["grep", "-I", "-l", "-F", sig] + refs)
+                for line in r.stdout.splitlines()[:20]:
+                    out.append(finding(2, "js-signature", line, "the PolinRider loader signature on a branch"))
+        r = run(g + ["log", "--all", "--format=%h", "--"] + sorted(PUSH_SCRIPTS))
+        if r.stdout.strip():
+            out.append(finding(2, "push-script-history", "git history", "PolinRider's push scripts appear in the commit history"))
+    # de-duplicate
+    seen, uniq = set(), []
+    for f in out:
+        k = (f["rule"], f["where"])
+        if k not in seen:
+            seen.add(k)
+            uniq.append(f)
+    return uniq
+
+
+# ---------------------------------------------------------------- stage 3: packages (host side)
+def known_bad_packages():
+    res = {}
+    for l in read_list(DATA / "known-bad-packages.txt"):
+        eco, name, ver = l.split("|")
+        res.setdefault((eco.lower(), name.lower()), set()).add(ver)
+    return res
+
+
+def lockfile_packages(repo_dir):
+    """(ecosystem, name, version) from npm lockfiles and pinned Python requirements."""
+    pk = []
+    for p in Path(repo_dir).rglob("package-lock.json"):
+        if "node_modules" in p.parts:
+            continue
+        try:
+            d = json.loads(p.read_text())
+        except Exception:
+            continue
+        for path, v in (d.get("packages") or {}).items():
+            if path and isinstance(v, dict) and v.get("version"):
+                pk.append(("npm", path.split("node_modules/")[-1], v["version"]))
+        for name, v in (d.get("dependencies") or {}).items():
+            if isinstance(v, dict) and v.get("version"):
+                pk.append(("npm", name, v["version"]))
+    for p in list(Path(repo_dir).rglob("yarn.lock")) + list(Path(repo_dir).rglob("pnpm-lock.yaml")):
+        if "node_modules" in p.parts:
+            continue
+        for m in re.finditer(r'^"?(@?[^@\s"/]+(?:/[^@\s"]+)?)@[^:\n]*:\n\s+version:? "?([^"\s]+)', p.read_text(errors="ignore"), re.M):
+            pk.append(("npm", m.group(1), m.group(2)))
+        for m in re.finditer(r"^\s+/?(@?[^@\s/]+(?:/[^@\s]+)?)@(\d[^:\s(]*)", p.read_text(errors="ignore"), re.M):
+            pk.append(("npm", m.group(1), m.group(2)))
+    for p in Path(repo_dir).rglob("requirements*.txt"):
+        for m in re.finditer(r"^([A-Za-z0-9_.-]+)==([^\s;#]+)", p.read_text(errors="ignore"), re.M):
+            pk.append(("pypi", m.group(1), m.group(2)))
+    return sorted(set(pk))
+
+
+def osv_batch(packages):
+    """Malicious (MAL-) advisories from OSV for (ecosystem, name, version-or-None)."""
+    hits = []
+    eco = {"npm": "npm", "pypi": "PyPI"}
+    for i in range(0, len(packages), 500):
+        chunk = packages[i:i + 500]
+        q = {"queries": [{"package": {"name": n, "ecosystem": eco[e]}, **({"version": v} if v else {})} for e, n, v in chunk]}
+        try:
+            res = http_json("https://api.osv.dev/v1/querybatch", q, timeout=60).get("results", [])
+        except Exception as ex:
+            return hits, f"OSV lookup failed: {ex}"
+        for (e, n, v), r in zip(chunk, res):
+            mal = [x["id"] for x in (r.get("vulns") or []) if x["id"].startswith("MAL-")]
+            if mal:
+                hits.append((e, n, v, mal[0]))
+    return hits, None
+
+
+def all_versions_bad(osv_id):
+    """True when an OSV MAL- entry covers every version (typical for look-alike packages)."""
+    try:
+        v = http_json(f"https://api.osv.dev/v1/vulns/{osv_id}")
+    except Exception:
+        return True
+    for a in v.get("affected", []):
+        for r in a.get("ranges", []):
+            ev = r.get("events", [])
+            if any(e.get("introduced") == "0" for e in ev) and not any("fixed" in e or "last_affected" in e for e in ev):
+                return True
+    return False
+
+
+def check_packages(packages):
+    out = []
+    bad = known_bad_packages()
+    for e, n, v in packages:
+        vs = bad.get((e, n.lower()))
+        if vs and ("*" in vs or (v and v in vs)):
+            out.append(finding(2, "bad-package", f"{n}@{v or 'any'}", "on the PolinRider advisory's list of malicious package versions"))
+        elif vs and not v:
+            out.append(finding(1, "bad-package-versions", n, f"some versions were malicious ({', '.join(sorted(vs))}); pin a version that is not on the list"))
+    hits, err = osv_batch(packages)
+    for e, n, v, mid in hits:
+        if v or all_versions_bad(mid):
+            out.append(finding(2, "osv-malicious", f"{n}@{v or 'any'}", f"flagged as malicious in the OSV database ({mid})"))
+        else:
+            out.append(finding(1, "osv-malicious-versions", n, f"some versions are flagged as malicious in OSV ({mid}); pin a clean version"))
+    if err:
+        out.append(finding(0, "osv", "OSV", err))
+    return out
+
+
+# ---------------------------------------------------------------- the full scan
+def container_scan(target, is_url, deep=False):
+    """Clone (when a URL) and read the repo inside a throwaway container. Returns (findings, host_dir)."""
+    if not docker_ok():
+        return [finding(3, "docker", "docker", "Docker is not running, so the repository could not be opened safely inside a container",
+                        "start Docker Desktop (open -a Docker), wait until it says it is running, then run the same command again")], None
+    if not ensure_image(SCAN_IMAGE, "scan.Dockerfile"):
+        return [finding(3, "docker", SCAN_IMAGE, "the scan container image could not be built (it is built once, from the internet)",
+                        "check your internet connection, then run ~/code/repo-guard/install.sh")], None
+    job = QUAR / uuid.uuid4().hex[:10]
+    job.mkdir(parents=True)
+    base = ["docker", "run", "--rm", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256",
+            "--memory", "1g", "-e", "GIT_TERMINAL_PROMPT=0", "-v", f"{ROOT}:/rg:ro", "-v", f"{job}:/work"]
+    if is_url:
+        inner = ["sh", "-c", 'git -c core.symlinks=false clone -q --no-recurse-submodules "$0" /work/repo && '
+                 'python3 /rg/bin/repo-guard _inner-scan /work/repo ' + ("--deep" if deep else ""), target]
+        cmd = base + [SCAN_IMAGE] + inner
+    else:
+        cmd = base[:-2] + ["-v", f"{job}:/work", "-v", f"{Path(target).resolve()}:/work/repo:ro", "--network", "none", SCAN_IMAGE,
+                           "python3", "/rg/bin/repo-guard", "_inner-scan", "/work/repo"] + (["--deep"] if deep else [])
+    try:
+        r = run(cmd, timeout=900)
+    except subprocess.TimeoutExpired:
+        return [finding(3, "timeout", target, "the download and check took longer than 15 minutes (very large repository or slow network)",
+                        "for a very large repository clone it yourself into a folder you do not open yet, then run: repo-guard scan <that folder>")], job
+    if r.returncode:
+        why, fix = clone_failure(r.stderr or r.stdout)
+        return [finding(3, "clone", target, why, fix)], job
+    try:
+        return json.loads(r.stdout), job
+    except json.JSONDecodeError:
+        return [finding(3, "scan", target, "the check started but returned no result (the repository may be too big for the container memory)",
+                        "run it again with --keep; if it fails again, look at the folder in ~/.repo-guard/quarantine by hand")], job
+
+
+def full_scan(target, deep=False, keep=False):
+    """Stage 1 lookup → stage 2 container content scan → stage 3 packages. Stops at the first known-bad result."""
+    findings, meta = [], {"target": target}
+    path = Path(os.path.expanduser(target))
+    is_url = not path.exists()
+    owner, repo = parse_github(target) if is_url else (None, None)
+    if owner:
+        f, meta = stage_lookup(owner, repo)
+        meta["target"] = target
+        findings += f
+        if any(x["level"] >= 2 for x in findings):
+            return verdict(findings, meta)
+    f, job = container_scan(clone_url(target) if is_url else str(path), is_url, deep)
+    findings += f
+    pkg_dir = (job / "repo") if is_url and job else path
+    if pkg_dir and Path(pkg_dir).exists():
+        packages = lockfile_packages(pkg_dir)
+        meta["packages"] = len(packages)
+        if packages:
+            findings += check_packages(packages)
+    if job and not keep:
+        shutil.rmtree(job, ignore_errors=True)
+    elif job:
+        meta["kept_at"] = str(job / "repo")
+    return verdict(findings, meta)
+
+
+def verdict(findings, meta):
+    level = max([f["level"] for f in findings] + [0])
+    owner = (meta.get("owner") or "").lower()
+    meta["trusted_owner"] = bool(owner) and owner in trusted_owners()
+    return {"level": level, "verdict": LEVEL_WORD[level], "findings": findings, "meta": meta}
+
+
+def print_report(res, show_sandbox_tip=True):
+    m = res["meta"]
+    print(f"\n{LEVEL_ICON[res['level']]} repo-guard: {res['verdict']} — {m.get('target')}")
+    if m.get("owner"):
+        extra = f", owner account {m['owner_age_days']} days old" if "owner_age_days" in m else ""
+        print(f"   owner: {m['owner']} ({'trusted' if m.get('trusted_owner') else 'not on your trusted list'}{extra})")
+    if "packages" in m:
+        print(f"   packages checked against OSV and the advisory list: {m['packages']}")
+    for f in sorted(res["findings"], key=lambda x: -x["level"]):
+        if f["level"] == 0:
+            continue
+        print(f"   {LEVEL_ICON[f['level']]} {f['where']}\n      {f['why']}")
+        if f.get("fix"):
+            print(f"      → what you can do: {f['fix']}")
+    if res["level"] == 0:
+        print("   Nothing known-bad, nothing odd.")
+    if res["level"] == 1:
+        print("   → Odd things are not proof of malware. Decide: stop, continue, or test it with: repo-guard sandbox", m.get("target"))
+    if res["level"] == 2:
+        print("   → Blocked. Do not download, open or run it.")
+    if res["level"] == 3:
+        print("   → NOT CHECKED, so treat it as not safe yet. Nothing was put in your folders. The reason and what you can do are above.")
+    if res["level"] == 0 and show_sandbox_tip and m.get("owner") and not m.get("trusted_owner"):
+        print(f"   → Not a trusted owner: if you plan to RUN this code, use: repo-guard sandbox {m.get('target')}")
+    if m.get("kept_at"):
+        print(f"   The checked copy is kept at {m['kept_at']}")
+
+
+def save_report(res, kind="scan"):
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(res["meta"].get("target")))[-60:]
+    f = REPORTS / f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{kind}-{name}.json"
+    f.write_text(json.dumps(res, indent=2))
+    return f
+
+
+# ---------------------------------------------------------------- commands
+def cmd_scan(a):
+    res = full_scan(a.target, deep=a.deep, keep=a.keep)
+    save_report(res)
+    print(json.dumps(res, indent=2)) if a.json else print_report(res)
+    return res["level"]
+
+
+GIT_CLONE_VALUE_FLAGS = {"-b", "--branch", "-o", "--origin", "-u", "--upload-pack", "--reference", "--separate-git-dir",
+                         "--depth", "--shallow-since", "--shallow-exclude", "-c", "--config", "-j", "--jobs", "--filter", "--template"}
+
+
+def clone_target(args, gh=False):
+    """The repository argument of 'git clone …' or 'gh repo clone …'."""
+    skip = False
+    for x in args:
+        if skip:
+            skip = False
+            continue
+        if x == "--":
+            continue
+        if x.startswith("-"):
+            skip = x in GIT_CLONE_VALUE_FLAGS
+            continue
+        return x
+    return None
+
+
+def cmd_clone_check(a):
+    target = clone_target(a.args)
+    if not target:
+        return 0
+    if Path(os.path.expanduser(target)).exists() and not parse_github(target)[0]:
+        return 0  # cloning a local folder
+    res = full_scan(target)
+    save_report(res)
+    print_report(res)
+    if res["level"] == 1 and sys.stdin.isatty():
+        ans = input("   Continue with the download anyway? [y/N] ").strip().lower()
+        return 0 if ans == "y" else 1
+    return res["level"]
+
+
+PKG_MANAGERS = {"npm": ("install", "i", "add", "ci"), "pnpm": ("install", "i", "add"), "yarn": ("add", "install"),
+                "bun": ("add", "install", "i"), "pip": ("install",), "pip3": ("install",), "uv": ("add", "pip"),
+                "npx": (None,), "bunx": (None,), "uvx": (None,), "pipx": ("install", "run")}
+
+
+def split_segments(cmd):
+    return [s.strip() for s in re.split(r"&&|\|\||;|\n|(?<!\|)\|(?!\|)", cmd) if s.strip()]
+
+
+def npm_spec(s):
+    """(name, version) of an npm spec like @scope/name@1.2.3 or name; a tag like @latest counts as no version."""
+    m = re.match(r"^(@[^/@\s]+/[^@\s]+|[^@\s/]+)(?:@(.+))?$", s)
+    if not m:
+        return None, None
+    v = m.group(2)
+    return m.group(1), (v if v and re.match(r"^\d", v) else None)
+
+
+def cmd_check_command(a):
+    """For LLM hooks: find clones, git-based installs and package installs in a shell command and check them."""
+    cmd = a.command
+    results = []
+    if PIPE_TO_SHELL.search(cmd):
+        results.append(verdict([finding(1, "pipe-to-shell", cmd[:120], "runs a downloaded script straight in the shell without any check")], {"target": cmd[:80]}))
+    for seg in split_segments(cmd):
+        try:
+            w = shlex.split(seg)
+        except ValueError:
+            w = seg.split()
+        while w and re.match(r"^[A-Z_]+=", w[0]):
+            w = w[1:]
+        if not w:
+            continue
+        tool = Path(w[0]).name
+        if tool == "git":
+            rest = w[1:]
+            while rest and rest[0] in ("-C", "-c"):
+                rest = rest[2:]
+            if rest[:1] == ["clone"]:
+                t = clone_target(rest[1:])
+                if t:
+                    results.append(full_scan(t))
+            elif rest[:2] == ["submodule", "add"]:
+                t = clone_target(rest[2:])
+                if t:
+                    results.append(full_scan(t))
+        elif tool == "gh" and w[1:3] == ["repo", "clone"]:
+            t = clone_target(w[3:])
+            if t:
+                results.append(full_scan(t))
+        elif tool in PKG_MANAGERS:
+            verbs = PKG_MANAGERS[tool]
+            args = w[1:]
+            if verbs != (None,):
+                if not args or args[0] not in verbs:
+                    continue
+                args = args[1:]
+                if tool == "uv" and args[:1] == ["install"]:
+                    args = args[1:]
+            eco = "pypi" if tool in ("pip", "pip3", "uv", "uvx", "pipx") else "npm"
+            pkgs, skip = [], False
+            for x in args:
+                if skip:
+                    skip = False
+                    continue
+                if x.startswith("-"):
+                    skip = x in ("-r", "--requirement", "-c", "--constraint", "-i", "--index-url", "--extra-index-url", "-t", "--target", "--prefix", "-p", "--package")
+                    if x in ("-e", "--editable"):
+                        continue
+                    continue
+                if eco == "pypi" and (x.endswith(".txt") or x in (".", "..") or x.startswith(("./", "/", "~"))):
+                    continue
+                x = re.sub(r"(\.git)?@[^/]*$", r"\1", x.split("#")[0]) if "://" in x or x.startswith("github:") else x
+                gh_owner, _ = parse_github(x.replace("git+", ""))
+                if gh_owner and ("github" in x or x.count("/") == 1 and eco == "npm" and not x.startswith("@")):
+                    results.append(full_scan(x.replace("git+", "").split("#")[0]))
+                elif eco == "npm":
+                    n, v = npm_spec(x)
+                    if n:
+                        pkgs.append(("npm", n, v))
+                else:
+                    m = re.match(r"^([A-Za-z0-9_.-]+)(?:==([^\s;]+))?$", x)
+                    if m:
+                        pkgs.append(("pypi", m.group(1), m.group(2)))
+                if tool in ("npx", "bunx", "uvx"):
+                    break  # only the package; the rest are its own arguments
+            if pkgs:
+                results.append(verdict(check_packages(pkgs), {"target": " ".join(f"{n}{'@' + v if v else ''}" for _, n, v in pkgs)}))
+    level = max([r["level"] for r in results] + [0])
+    out = {"level": level, "verdict": LEVEL_WORD[level], "checked": results}
+    if a.json:
+        print(json.dumps(out, indent=2))
+    else:
+        for r in results:
+            print_report(r)
+        if not results:
+            print("repo-guard: nothing to check in this command.")
+    return level
+
+
+# ---------------------------------------------------------------- sandbox: run the code, watch what it does
+ALLOWED_HOSTS = ("registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org", "github.com",
+                 "codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com", "nodejs.org",
+                 "api.github.com", "registry.npmmirror.com")
+HONEYPOTS = (".ssh/id_ed25519", ".aws/credentials", ".git-credentials", ".config/gh/hosts.yml",
+             ".config/solana/id.json", ".config/google-chrome/Default/Login Data", ".mozilla/firefox", "Library/Keychains",
+             ".config/Exodus", ".electrum/wallets")
+
+
+def parse_strace_string(s):
+    """Decode a strace "..." string (octal and C escapes) to bytes."""
+    out, i = bytearray(), 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n.isdigit():
+                j = i + 1
+                while j < len(s) and j < i + 4 and s[j].isdigit():
+                    j += 1
+                out.append(int(s[i + 1:j], 8) & 255)
+                i = j
+                continue
+            out.append({"n": 10, "t": 9, "r": 13, "v": 11, "f": 12, '"': 34, "\\": 92}.get(n, ord(n)))
+            i += 2
+            continue
+        out.append(ord(c) & 255)
+        i += 1
+    return bytes(out)
+
+
+def dns_name(packet):
+    try:
+        i, labels = 12, []
+        while packet[i]:
+            n = packet[i]
+            labels.append(packet[i + 1:i + 1 + n].decode("ascii", "ignore"))
+            i += 1 + n
+        return ".".join(labels).lower()
+    except Exception:
+        return None
+
+
+def analyse_trace(out_dir):
+    out_dir = Path(out_dir)
+    execs, conns, names, honey, writes = [], set(), set(), set(), set()
+    trace = out_dir / "trace.log"
+    text = trace.read_text(errors="ignore") if trace.exists() else ""
+    for line in text.splitlines():
+        m = re.search(r'execve\("([^"]+)", \[(.*?)\]', line)
+        if m:
+            argv = re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(2))
+            execs.append(" ".join(argv)[:200] or m.group(1))
+            continue
+        m = re.search(r'connect\(\d+, \{sa_family=AF_INET6?, sin6?_port=htons\((\d+)\),.*?inet_(?:addr|pton)\((?:AF_INET6, )?"([^"]+)"', line)
+        if m and m.group(1) != "53" and not m.group(2).startswith("127.") and m.group(2) != "::1":
+            conns.add(f"{m.group(2)}:{m.group(1)}")
+            continue
+        if re.search(r'\bsend(to|msg|mmsg)\(', line):
+            for s in re.findall(r'"((?:[^"\\]|\\.)*)"', line):
+                b = parse_strace_string(s)
+                if len(b) > 17 and not (b[2] & 0x80) and b[4:6] == b"\x00\x01":
+                    n = dns_name(b)
+                    if n and "." in n and re.match(r"^[a-z0-9.-]+$", n):
+                        names.add(n)
+            continue
+        m = re.search(r'openat\([^,]+, "([^"]+)", ([A-Z_|]+)', line)
+        if m:
+            path, flags = m.group(1), m.group(2)
+            if "/home/dev/" in path and any(h in path for h in HONEYPOTS):
+                honey.add(path)
+            if ("O_WRONLY" in flags or "O_RDWR" in flags or "O_CREAT" in flags) and not re.match(
+                    r"^(/work/|/tmp/|/dev/|/proc/|/home/dev/\.(npm|cache|local|config/npm|node-gyp|pnpm|yarn)|/home/dev/\.npmrc)", path):
+                writes.add(path)
+    findings = []
+    hosts = set(read_list(DATA / "blockchain-hosts.txt"))
+    for p in sorted(honey):
+        findings.append(finding(2, "secret-read", p, "the code read a (fake) secret file: real malware steals keys, wallets and browser passwords this way"))
+    for n in sorted(names):
+        if n in hosts:
+            findings.append(finding(2, "blockchain-call", n, "contacted a blockchain service used by PolinRider to find its server"))
+        elif not n.endswith(ALLOWED_HOSTS):
+            findings.append(finding(1, "network", n, "contacted a server that installing or building normally does not need"))
+    for w in sorted(writes):
+        lvl = 2 if (".npm-ws" in w or w.endswith("npm/lib/cli.js") or ".inz." in w) else 1
+        findings.append(finding(lvl, "write-outside", w, "wrote a file outside the project folder" + (" (a PolinRider persistence file)" if lvl == 2 else "")))
+    odd_prog = [e for e in execs if re.match(r"^(curl|wget|nc|ncat|osascript|bash -c|sh -c .*(base64|curl|wget)|python3? -c|node -e|node -i)", e)]
+    for e in sorted(set(odd_prog))[:15]:
+        findings.append(finding(1, "odd-program", e[:120], "started a program that a normal build or install rarely needs"))
+    ps = (out_dir / "ps.txt").read_text(errors="ignore") if (out_dir / "ps.txt").exists() else ""
+    survivors = [l for l in ps.splitlines()[1:] if l.strip() and not re.search(r"run\.sh|ps -eo|grep -v", l)]
+    for s in survivors[:10]:
+        findings.append(finding(1, "still-running", s.strip()[:160], "a process kept running after the commands ended (malware detaches like this)"))
+    steps = (out_dir / "steps.log").read_text(errors="ignore") if (out_dir / "steps.log").exists() else ""
+    summary = {"programs_started": len(execs), "connections": sorted(conns)[:30], "dns_names": sorted(names)[:50], "steps": steps.splitlines()}
+    return findings, summary
+
+
+def cmd_sandbox(a):
+    target = a.target
+    path = Path(os.path.expanduser(target))
+    is_url = not path.exists()
+    print(f"repo-guard sandbox: {target}\n 1/3 deep static scan …", file=sys.stderr)
+    static = full_scan(target, deep=True)
+    if static["level"] == 2 and not a.force:
+        static["meta"]["sandbox"] = "not run: the static scan already found known-bad code (use --force to run it anyway)"
+        save_report(static, "sandbox")
+        print(json.dumps(static, indent=2)) if a.json else print_report(static, False)
+        return 2
+    if not docker_ok() or not ensure_image(SANDBOX_IMAGE, "sandbox.Dockerfile"):
+        print("Docker is not running or the sandbox image could not be built.", file=sys.stderr)
+        return 3
+    out = QUAR / ("sandbox-" + uuid.uuid4().hex[:8])
+    out.mkdir(parents=True)
+    print(f" 2/3 running it in a throwaway container ({'no internet' if a.offline else 'internet on, fake secrets only'}), up to {a.minutes} min …", file=sys.stderr)
+    cmd = ["docker", "run", "--rm", "--cap-drop", "ALL", "--cap-add", "SYS_PTRACE", "--security-opt", "no-new-privileges",
+           "--pids-limit", "512", "--memory", "2g", "--cpus", "2", "--tmpfs", "/work:exec,size=3g,uid=10001,gid=10001",
+           "-v", f"{ROOT}:/rg:ro", "-v", f"{out}:/out", "-e", f"RG_URL={clone_url(target) if is_url else ''}"]
+    if a.offline:
+        cmd += ["--network", "none"]
+    if not is_url:
+        cmd += ["-v", f"{path.resolve()}:/src:ro"]
+    cmd += [SANDBOX_IMAGE, "bash", "/rg/sandbox/run.sh"]
+    try:
+        run(cmd, timeout=a.minutes * 60 + 120)
+    except subprocess.TimeoutExpired:
+        pass
+    print(" 3/3 reading what it did …", file=sys.stderr)
+    dyn, summary = analyse_trace(out)
+    res = verdict(static["findings"] + dyn, {**static["meta"], "sandbox": summary})
+    f = save_report(res, "sandbox")
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print_report(res, False)
+        print(f"   Sandbox: {summary['programs_started']} programs started; servers contacted: {', '.join(summary['dns_names'][:12]) or 'none'}")
+        print("   A quiet sandbox lowers the risk but does not prove the code is clean: some malware stays quiet in containers.")
+        print(f"   Full report: {f}")
+    if not a.keep:
+        shutil.rmtree(out, ignore_errors=True)
+    return res["level"]
+
+
+# ---------------------------------------------------------------- machine scan (weekly)
+def alert(lines):
+    ALERTS.parent.mkdir(parents=True, exist_ok=True)
+    with ALERTS.open("a") as f:
+        f.write(f"\n=== repo-guard machine scan {datetime.datetime.now():%Y-%m-%d %H:%M} ===\n" + "\n".join(lines) + "\n")
+    if sys.platform == "darwin" and not os.environ.get("REPO_GUARD_NO_NOTIFY"):
+        run(["osascript", "-e", 'display notification "PolinRider traces found: read ~/security-alerts.log" with title "repo-guard" sound name "Basso"'])
+
+
+def quarantine(p, qdir, actions):
+    qdir.mkdir(parents=True, exist_ok=True)
+    dest = qdir / (str(p).strip("/").replace("/", "__"))
+    try:
+        shutil.move(str(p), str(dest))
+        os.chmod(dest, 0o000)
+        actions.append(f"MOVED {p} -> {dest} (permissions removed)")
+    except Exception as e:
+        actions.append(f"COULD NOT MOVE {p}: {e} (remove it by hand)")
+
+
+# Skipped by the weekly scan: caches, the Trash and folders macOS protects (scanning them pops up permission requests).
+PRUNE = ["(", "-path", "*/Library/Caches", "-o", "-path", "*/Library/Containers", "-o", "-path", "*/Library/Group Containers",
+         "-o", "-path", "*/.Trash", "-o", "-path", "*/Library/Mail", "-o", "-path", "*/Library/Messages", "-o", "-path", "*/Library/Photos",
+         "-o", "-path", "*/.repo-guard", ")", "-prune", "-o"]
+
+
+def cmd_machine_scan(a):
+    home = Path.home()
+    found, actions = [], []
+    qdir = STATE / "machine-quarantine" / f"{datetime.datetime.now():%Y%m%d-%H%M%S}"
+    # 1. the persistence file
+    for p in sorted((home / ".node_modules").glob(".npm-ws*")):
+        found.append(f"persistence file {p}")
+        if a.quarantine:
+            quarantine(p, qdir, actions)
+    # 2. npm's own cli.js patched (every npm command restarts the malware)
+    roots = [home, Path("/opt/homebrew"), Path("/usr/local"), Path("/Applications")]
+    for root in roots:
+        if not root.exists():
+            continue
+        r = run(["find", str(root), "-xdev"] + PRUNE + ["-path", "*/npm/lib/cli.js", "-print"], timeout=1800)
+        for f in r.stdout.splitlines():
+            try:
+                if re.search(r"M260630A|NPM_WS_SHIM", Path(f).read_text(errors="ignore")):
+                    found.append(f"patched npm file {f}: npm and Node.js must be reinstalled")
+                    if a.quarantine:
+                        quarantine(Path(f), qdir, actions)
+            except OSError:
+                pass
+    # 3. files injected next to editor and Discord startup files
+    for root in (home, Path("/Applications"), Path("/usr/share")):
+        r = run(["find", str(root), "-xdev"] + PRUNE + ["(", "-name", "*.inz.cjs", "-o", "-name", "*.inz.orig", "-o", "-name", "*.inz.tmp", ")", "-print"], timeout=1800)
+        for f in r.stdout.splitlines():
+            found.append(f"injected startup file {f}")
+            if a.quarantine:
+                quarantine(Path(f), qdir, actions)
+    # 4. temporary files of the loader
+    for t in ("/tmp/tmp7A863DD1.tmp", "/tmp/tmp7A863DD6.tmp"):
+        if Path(t).exists():
+            found.append(f"loader temp file {t}")
+            if a.quarantine:
+                quarantine(Path(t), qdir, actions)
+    # 5. the hidden node process
+    ps = run(["ps", "-axww", "-o", "pid,ppid,lstart,command"]).stdout
+    for l in ps.splitlines():
+        if re.search(r"_t_s|_H2|global\['r'\]=require", l) and "repo-guard" not in l:
+            pid = l.split()[0]
+            found.append(f"hidden malware process: {l.strip()[:200]}")
+            if a.quarantine:
+                run(["kill", "-TERM", pid])
+                time.sleep(2)
+                run(["kill", "-KILL", pid])
+                actions.append(f"STOPPED process {pid}")
+    # 6. the fake VS Code / Cursor extension
+    for cli in ("code", "cursor"):
+        if shutil.which(cli):
+            for ext in run([cli, "--list-extensions"]).stdout.split():
+                if "huntrole" in ext.lower():
+                    found.append(f"malicious editor extension {ext} in {cli}")
+                    if a.quarantine:
+                        run([cli, "--uninstall-extension", ext])
+                        actions.append(f"UNINSTALLED {ext} from {cli}")
+    for d in (home / ".vscode/extensions", home / ".cursor/extensions"):
+        for e in d.glob("huntrole.*") if d.exists() else []:
+            found.append(f"malicious extension folder {e}")
+            if a.quarantine:
+                quarantine(e, qdir, actions)
+    # weekly housekeeping: lists, and force-push protection back on everywhere
+    if a.weekly:
+        known_bad_lists(refresh=True)
+        if (STATE / "protect-weekly").exists():
+            r = protect_all(apply=True, quiet=True)
+            if r:
+                actions.append(r)
+    log = STATE / "machine-scan.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a") as f:
+        f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M} {'FOUND ' + str(len(found)) if found else 'clean'}\n")
+    if found:
+        lines = ["FOUND:"] + [f"  - {x}" for x in found] + ["ACTIONS:"] + [f"  - {x}" for x in (actions or ["none (run with --quarantine)"])] + [
+            "WHAT THIS MEANS: this Mac ran PolinRider. Moving the files stops it, but it may already have stolen secrets.",
+            "DO NOW, from a clean device: change your GitHub password, revoke tokens and SSH keys, npm tokens, cloud keys,",
+            "every .env value and saved browser passwords; move crypto to new wallets. Reinstall Node.js and npm."]
+        alert(lines)
+        print("\n".join(lines))
+        return 2
+    print(f"repo-guard machine scan: clean ({datetime.datetime.now():%Y-%m-%d %H:%M})")
+    return 0
+
+
+# ---------------------------------------------------------------- GitHub force-push protection
+def gh_json(args, data=None):
+    r = run(["gh", "api"] + args + (["--input", "-"] if data is not None else []), timeout=60,
+            **({"input": json.dumps(data)} if data is not None else {}))
+    if r.returncode:
+        raise RuntimeError((r.stderr or r.stdout).strip()[:300])
+    return json.loads(r.stdout or "null")
+
+
+def my_repos():
+    login = gh_json(["user"])["login"]
+    r = run(["gh", "api", "--paginate", "user/repos?affiliation=owner&per_page=100", "--jq", ".[] | @json"], timeout=120)
+    repos = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
+    return login, [x for x in repos if not x.get("archived")]
+
+
+def find_ruleset(full):
+    for rs in gh_json([f"repos/{full}/rulesets"]) or []:
+        if rs.get("name") == RULESET_NAME:
+            return rs
+    return None
+
+
+RULESET_BODY = {"name": RULESET_NAME, "target": "branch", "enforcement": "active",
+                "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                "rules": [{"type": "non_fast_forward"}, {"type": "deletion"}]}
+
+
+def protect_all(apply, quiet=False):
+    login, repos = my_repos()
+    done, missing = [], []
+    for r in repos:
+        full = r["full_name"]
+        try:
+            rs = find_ruleset(full)
+        except RuntimeError as e:
+            missing.append(f"{full}: cannot read rules ({e})")
+            continue
+        if rs and rs.get("enforcement") == "active":
+            continue
+        if not apply:
+            missing.append(full + (" (rule exists but is OFF)" if rs else ""))
+            continue
+        try:
+            if rs:
+                gh_json(["-X", "PUT", f"repos/{full}/rulesets/{rs['id']}"], {"enforcement": "active"})
+            else:
+                gh_json(["-X", "POST", f"repos/{full}/rulesets"], RULESET_BODY)
+            done.append(full)
+        except RuntimeError as e:
+            missing.append(f"{full}: {e}")
+    if not quiet:
+        print(f"{login}: {len(repos)} repositories.")
+        print(("Protected now: " + ", ".join(done)) if done else "Nothing to change.")
+        if missing:
+            print(("Not protected yet (run with --apply): " if not apply else "Problems: ") + "; ".join(missing))
+    return f"force-push protection switched back on for: {', '.join(done)}" if done else ""
+
+
+def cmd_protect(a):
+    if not shutil.which("gh"):
+        print("The GitHub CLI (gh) is needed and must be logged in.")
+        return 3
+    if a.disable_all:
+        login, repos = my_repos()
+        for r in repos:
+            rs = find_ruleset(r["full_name"])
+            if rs:
+                gh_json(["-X", "PUT", f"repos/{r['full_name']}/rulesets/{rs['id']}"], {"enforcement": "disabled"})
+        (STATE / "protect-weekly").unlink(missing_ok=True)
+        print(f"Force-push protection switched OFF on all {len(repos)} repositories, and the weekly re-check stopped.")
+        return 0
+    protect_all(a.apply)
+    if a.apply:
+        STATE.mkdir(parents=True, exist_ok=True)
+        (STATE / "protect-weekly").write_text("1")
+        print("The weekly job will switch the rule back on wherever it is off, and add it to new repositories.")
+    return 0
+
+
+def cmd_force_push_window(a):
+    full = a.repo if "/" in a.repo else gh_json(["user"])["login"] + "/" + a.repo
+    rs = find_ruleset(full)
+    if not rs:
+        print(f"{full} has no repo-guard rule: force-push is already allowed there.")
+        return 0
+    log = STATE / "force-push-windows.log"
+    reason = a.reason or input("Why do you need a force-push? (written to the log) ").strip() or "no reason given"
+    gh_json(["-X", "PUT", f"repos/{full}/rulesets/{rs['id']}"], {"enforcement": "disabled"})
+    with log.open("a") as f:
+        f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M} OPEN {full} for {a.minutes} min: {reason}\n")
+    print(f"Force-push is ALLOWED on {full} for {a.minutes} minutes. Do it now: git push --force-with-lease")
+    print("Press Enter when you are done (or wait).")
+    try:
+        import select
+        select.select([sys.stdin], [], [], a.minutes * 60)
+    except Exception:
+        time.sleep(a.minutes * 60)
+    gh_json(["-X", "PUT", f"repos/{full}/rulesets/{rs['id']}"], {"enforcement": "active"})
+    with log.open("a") as f:
+        f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M} CLOSED {full}\n")
+    print(f"Force-push is BLOCKED again on {full}.")
+    return 0
+
+
+# ---------------------------------------------------------------- trusted owners, lists
+def cmd_trust(a):
+    owners = trusted_owners()
+    if a.cmd == "trusted":
+        print("\n".join(sorted(owners)))
+        return 0
+    name = a.owner.strip().lower()
+    lines = read_list(TRUSTED)
+    if a.cmd == "trust" and name not in owners:
+        lines.append(a.owner.strip())
+    if a.cmd == "untrust":
+        lines = [l for l in lines if l.lower() != name]
+    TRUSTED.write_text("# Trusted GitHub owners (exact names). The full scan always runs.\n" + "\n".join(lines) + "\n")
+    print(f"{a.cmd}: {a.owner}")
+    return 0
+
+
+def cmd_update_lists(a):
+    repos, owners = known_bad_lists(refresh=True)
+    print(f"Known-bad lists refreshed: {len(repos)} repositories, {len(owners)} owners (OpenSourceMalware).")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="repo-guard", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    x = s.add_parser("scan", help="check a repository before downloading or opening it")
+    x.add_argument("target")
+    x.add_argument("--deep", action="store_true", help="also read generated and minified files, stricter limits")
+    x.add_argument("--keep", action="store_true", help="keep the checked copy in ~/.repo-guard/quarantine")
+    x.add_argument("--json", action="store_true")
+    x = s.add_parser("clone-check", help="(for the git/gh shortcuts) check the repository of a clone command")
+    x.add_argument("args", nargs=argparse.REMAINDER)
+    x = s.add_parser("check-command", help="(for LLM hooks) check every clone and install in a shell command")
+    x.add_argument("command")
+    x.add_argument("--json", action="store_true")
+    x = s.add_parser("sandbox", help="run the code in a throwaway container and report what it does")
+    x.add_argument("target")
+    x.add_argument("--offline", action="store_true", help="no internet in the container")
+    x.add_argument("--minutes", type=int, default=10)
+    x.add_argument("--force", action="store_true", help="run even if the static scan found known-bad code")
+    x.add_argument("--keep", action="store_true")
+    x.add_argument("--json", action="store_true")
+    x = s.add_parser("machine-scan", help="check this Mac for PolinRider leftovers")
+    x.add_argument("--quarantine", action="store_true", help="move what is found to ~/.repo-guard/machine-quarantine")
+    x.add_argument("--weekly", action="store_true", help="also refresh lists and re-apply force-push protection")
+    for c in ("trust", "untrust"):
+        s.add_parser(c).add_argument("owner")
+    s.add_parser("trusted")
+    x = s.add_parser("protect-repos", help="block force-pushes and deletion of the default branch on all your repos")
+    x.add_argument("--apply", action="store_true", help="make the change (without it: only show what is missing)")
+    x.add_argument("--disable-all", action="store_true", help="switch the protection off everywhere and stop the weekly re-check")
+    x = s.add_parser("force-push-window", help="owner only: allow a force-push on one repo for a few minutes, logged")
+    x.add_argument("repo")
+    x.add_argument("--minutes", type=int, default=10)
+    x.add_argument("--reason")
+    s.add_parser("update-lists")
+    x = s.add_parser("_inner-scan")  # runs inside the scan container
+    x.add_argument("dir")
+    x.add_argument("--deep", action="store_true")
+    # clone-check gets the raw arguments of "git clone …" / "gh repo clone …", flags first included.
+    if len(sys.argv) > 1 and sys.argv[1] == "clone-check":
+        return cmd_clone_check(argparse.Namespace(args=sys.argv[2:]))
+    try:
+        a = p.parse_args()
+    except SystemExit as e:
+        return 0 if e.code == 0 else 3  # a usage error is "could not check" (3), never "known bad" (2)
+    if a.cmd == "_inner-scan":
+        print(json.dumps(inner_scan(a.dir, a.deep)))
+        return 0
+    fn = {"scan": cmd_scan, "clone-check": cmd_clone_check, "check-command": cmd_check_command, "sandbox": cmd_sandbox,
+          "machine-scan": cmd_machine_scan, "trust": cmd_trust, "untrust": cmd_trust, "trusted": cmd_trust,
+          "protect-repos": cmd_protect, "force-push-window": cmd_force_push_window, "update-lists": cmd_update_lists}[a.cmd]
+    try:
+        return fn(a)
+    except KeyboardInterrupt:
+        return 3
+    except Exception as e:  # any crash is "could not check" (3), never "odd" (1)
+        print(f"❓ repo-guard could not finish: {type(e).__name__}: {e}\n"
+              "   → NOT CHECKED, so treat it as not safe yet. Run the same command again; if it repeats, report this message.", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
