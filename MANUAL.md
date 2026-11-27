@@ -23,11 +23,32 @@ Written 27 November 2026. Works on **macOS, Linux and Windows**. Built and teste
 
 ## 1. Why: what happened
 
-**PolinRider** is a malware campaign aimed at software developers, attributed (by OpenSourceMalware and Socket; no government statement) to North Korea's Lazarus Group. Researchers named it in March 2026; on 26–27 November 2026 it was reported to have poisoned **at least 7,609 GitHub repositories across 2,330 accounts** (Apiiro's count, early November), and it was still active.
+**PolinRider** is a malware campaign aimed at software developers, attributed (by OpenSourceMalware and Socket; no government statement) to North Korea's Lazarus Group. **It is not new, but it is active right now:** the earliest known samples are from May 2025 and researchers named it in March 2026. The news of 26–27 November 2026 is about a **new wave** in October and November 2026, and it was still going on when this manual was written.
+
+**Timeline** (from the ThreatDefence advisory of 27 November 2026, which collects the researchers' reports; §10):
+
+| Date | What happened |
+|---|---|
+| May 4, 2025 | Hijacked npm packages (`itsa…`) published: the earliest known samples. (Q-Pulse traces the Python loader back to February 2025.) |
+| November 2025 | A developer first reports the hidden code in a repository. |
+| March 8, 2026 | OpenSourceMalware names the campaign PolinRider: 675 infected repositories. |
+| April 2026 | New tricks: the VS Code task that runs when a folder is opened, and fake font files. OpenSourceMalware: 1,951 repositories (April 11). |
+| June–July 2026 | Spreads to Go modules and PHP (Packagist). 4,367 repositories (July 9). July 25: the loader starts reading its server address from Ethereum transactions. |
+| September 18, 2026 | US, Japanese, Australian and German agencies warn about the North Korean group behind "Contagious Interview" (fake job interviews): at least 30,000 devices infected in 100+ countries from December 2025 to July 2026. That advisory does not name PolinRider. |
+| **October 19, 2026** | **New wave starts:** poisoned commits force-pushed into open pull requests of real projects (AsyncAPI, CircuitVerse, Open Food Facts). |
+| October 21, 2026 | A fake "HuntRole" VS Code extension is published on the marketplace (removed by November 24). |
+| November 3–4, 2026 | Hijacked maintainer accounts publish 12 poisoned npm releases; npm removes them within about 22 hours. |
+| November 9, 2026 | Apiiro counts **at least 7,609 infected repositories across 2,330 accounts**. |
+| November 12–13, 2026 | npm replaces the look-alike Tailwind packages (fake recruiter "AccuraSoftHire") with security placeholders. |
+| November 24, 2026 | SafeDep finds a new Python version of the loader in 375 repositories (370 pushed in November). |
+| **November 25, 2026** | GitHub suspends the account behind the poisoned pull requests; CircuitVerse deletes 40 installers built from them. **The attacker posts a new server address, and new poisoned packages appear on November 25 and 26.** |
+| November 26–27, 2026 | StepSecurity, The Hacker News and ThreatDefence publish: this is the news that reached Claude Checks (story #214). |
+
+**What this means for you:** the old lists (March–July) do not contain the November wave, and the attacker was still publishing on November 25–26. Apiiro also found 1,949 repositories infected **again** after they had been cleaned and publicly listed. This is why repo-guard checks the content of every repository, not only the lists, and why the lists must be refreshed (`repo-guard update-lists`, also weekly).
 
 **How a developer gets infected** (any one is enough):
 - a fake job "take-home assignment" from a recruiter (names used: HuntRole, AccuraSoftHire);
-- a poisoned package: hijacked releases of real npm packages, or look-alike packages imitating Tailwind CSS plugins;
+- a poisoned package: hijacked releases of real npm packages, or look-alike packages imitating Tailwind CSS plugins. The code runs when the package is **loaded**, not when it is installed, so `npm install --ignore-scripts` does **not** stop it;
 - building, testing or **opening** an already infected repository, fork or pull request.
 
 **Where the loader hides** (built to pass a quick code review):
