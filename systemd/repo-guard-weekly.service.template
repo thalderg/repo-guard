@@ -1,0 +1,8 @@
+[Unit]
+Description=repo-guard weekly machine scan (PolinRider leftovers, known-bad lists, force-push protection)
+
+[Service]
+Type=oneshot
+ExecStart=__ROOT__/bin/repo-guard machine-scan --quarantine --weekly
+StandardOutput=append:__HOME__/.repo-guard/weekly.out.log
+StandardError=append:__HOME__/.repo-guard/weekly.err.log

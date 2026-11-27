@@ -2,7 +2,7 @@
 
 **Protecting your machine and your GitHub repositories from poisoned code — by hand, with repo-guard, and with AI-agent hooks.**
 
-Written 27 November 2026. Status of what is described: built and tested on this Mac (see "What was tested" at the end).
+Written 27 November 2026. Works on **macOS, Linux and Windows**. Built and tested on macOS; the Linux and Windows installers were added the same day (what was tested on which system: §9).
 
 ---
 
@@ -116,21 +116,34 @@ Two ways that are not painful:
 
 Never run take-home assignments or code from strangers on a machine that holds work access, wallets or production keys.
 
-### 3.6 Check your Mac
+### 3.6 Check your computer
 
-These commands only read (from the advisory). **Do not run `npm` on a machine you suspect**: if npm's own files are patched, any npm command restarts the malware.
+These commands only read. **Do not run `npm` on a machine you suspect**: if npm's own files are patched, any npm command restarts the malware.
+
+**macOS and Linux** (the advisory's own checks; on Linux, editors and Discord live in `/usr/share` or `/opt` instead of `/Applications`):
 
 ```bash
 ls -la ~/.node_modules/.npm-ws* 2>/dev/null
 find / -xdev -path '*/npm/lib/cli.js' 2>/dev/null | xargs grep -l -E 'M260630A|NPM_WS_SHIM' 2>/dev/null
-find ~ /Applications /usr/share \( -name '*.inz.cjs' -o -name '*.inz.orig' -o -name '*.inz.tmp' \) 2>/dev/null
+find ~ /Applications /usr/share /opt \( -name '*.inz.cjs' -o -name '*.inz.orig' -o -name '*.inz.tmp' \) 2>/dev/null
 ls -la /tmp/tmp7A863DD1.tmp /tmp/tmp7A863DD6.tmp 2>/dev/null
-ps -axww -o pid,ppid,lstart,command | grep -E "_t_s|_H2|global\['r'\]=require" | grep -v grep
+ps axww -o pid,ppid,lstart,command | grep -E "_t_s|_H2|global\['r'\]=require" | grep -v grep
 code --list-extensions | grep -i huntrole
 ```
 
+**Windows** (PowerShell; the same checks translated to Windows paths. The advisory describes macOS and Linux, so the Windows paths are an assumption, not confirmed):
+
+```powershell
+Get-ChildItem "$HOME\.node_modules" -Filter '.npm-ws*' -Force -ErrorAction SilentlyContinue
+Get-ChildItem "$env:APPDATA\npm", "$env:ProgramFiles\nodejs" -Recurse -Filter cli.js -ErrorAction SilentlyContinue | Where-Object FullName -like '*\npm\lib\cli.js' | Select-String 'M260630A|NPM_WS_SHIM' -List
+Get-ChildItem $HOME, $env:ProgramFiles -Recurse -Force -Include *.inz.cjs, *.inz.orig, *.inz.tmp -ErrorAction SilentlyContinue
+Get-ChildItem $env:TEMP -Filter 'tmp7A863DD*.tmp' -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process | Where-Object CommandLine -match "_t_s|_H2|global\['r'\]=require"
+code --list-extensions | Select-String huntrole
+```
+
 No output means nothing found. **A hit on any of the first four lines means the machine is infected.** Then, in this order:
-1. Stop the hidden process (`kill <pid>`), move the files away.
+1. Stop the hidden process (`kill <pid>`; Windows: `Stop-Process -Id <pid> -Force`), move the files away.
 2. Remove Node.js and npm and reinstall them (a patched `cli.js` cannot be trusted).
 3. **From a clean device**, change and revoke everything the machine could read: GitHub password, personal access tokens, SSH keys, OAuth and GitHub App grants, npm tokens, cloud and database credentials, every `.env` value, browser-saved passwords; move crypto to new wallets.
 4. Clean your repositories **from a clean machine** or GitHub's web editor (a fix pushed from an infected machine gets overwritten: researchers saw 9 of 16 cleanup commits overwritten).
@@ -156,14 +169,14 @@ Limits: GitHub has no account-wide setting for personal accounts (one ruleset pe
 What you lose: **nothing you normally use.** Tasks still run when you start them; only tasks that start **by themselves** when a folder opens are stopped. Workspace Trust asks once per new folder "Do you trust the authors?"; until you say yes, tasks, debugging and some extensions are paused in that folder only.
 
 Steps (do it in VS Code, then the same in Cursor, which is built on VS Code):
-1. Press **Cmd+Shift+P**.
+1. Press **Cmd+Shift+P** (Windows and Linux: **Ctrl+Shift+P**).
 2. Type **Preferences: Open User Settings (JSON)** and press Enter.
 3. Inside the outer `{ }`, add (put a comma after the line before, if needed):
    ```json
    "task.allowAutomaticTasks": "off",
    "security.workspace.trust.enabled": true
    ```
-4. Save (**Cmd+S**).
+4. Save (**Cmd+S**; Windows and Linux: **Ctrl+S**).
 5. When you open an unknown folder, choose **"No, I don't trust the authors"** (Restricted Mode) until you have checked it.
 
 ## 4. The automated way: repo-guard
@@ -172,11 +185,54 @@ repo-guard (`~/code/repo-guard`) automates §3.1–3.8. One command, one set of 
 
 ### 4.1 Install
 
-```bash
-cd ~/code/repo-guard && ./install.sh
-```
+No administrator rights are needed on any system. Every installer does the same five steps:
+1. puts `repo-guard` on your PATH (`~/bin`);
+2. builds the two container images `repo-guard-scan` and `repo-guard-sandbox` (if Docker is not running yet, they are built at first use);
+3. adds the git/gh clone shortcuts (§4.3);
+4. registers the weekly machine scan, Sundays at 10:00 (§4.6);
+5. downloads the known-bad lists.
 
-It: links `~/bin/repo-guard`; builds two container images (`repo-guard-scan`, `repo-guard-sandbox`); adds the git/gh shortcuts to `~/.zshrc` (backup: `~/.zshrc.bak-repo-guard`); registers the weekly job (launchd, Sundays 10:00); downloads the known-bad lists. Open a new terminal afterwards. Optional: `brew install osv-scanner`.
+Running it again is safe: it replaces its own lines and does not add them twice.
+
+**macOS**
+1. Install Docker Desktop (https://docs.docker.com/desktop/setup/install/mac-install/) and start it.
+2. Install and log in to the GitHub CLI: `brew install gh`, then `gh auth login`.
+3. Download repo-guard and install it:
+   ```bash
+   git clone https://github.com/thalderg/repo-guard ~/code/repo-guard
+   cd ~/code/repo-guard && ./install.sh
+   ```
+4. Open a new terminal.
+
+**Linux (Ubuntu, Debian, Fedora, …)**
+1. Install Python 3 and Git: `sudo apt install python3 git` (Fedora: `sudo dnf install python3 git`).
+2. Install Docker Engine (https://docs.docker.com/engine/install/) or Docker Desktop for Linux, and allow your user to use it: `sudo usermod -aG docker $USER`, then log out and in. Check: `docker info` works without `sudo`.
+3. Install and log in to the GitHub CLI (https://github.com/cli/cli/blob/trunk/docs/install_linux.md), then `gh auth login`.
+4. Download repo-guard and install it (same commands as macOS).
+5. Open a new terminal.
+
+The weekly scan uses a **systemd user timer** (check: `systemctl --user list-timers`); without systemd it uses **cron** (check: `crontab -l`). A systemd user timer runs only while you are logged in; to run it also when you are logged out: `sudo loginctl enable-linger $USER`.
+
+**Windows 10/11**
+1. Install the requirements (in PowerShell; or download them from their websites):
+   ```powershell
+   winget install Python.Python.3.12
+   winget install Git.Git
+   winget install GitHub.cli
+   winget install Docker.DockerDesktop
+   ```
+   Start Docker Desktop once (it uses WSL 2; follow its first-start steps). Then `gh auth login` in a new PowerShell.
+2. Download repo-guard and install it:
+   ```powershell
+   git clone https://github.com/thalderg/repo-guard $HOME\code\repo-guard
+   cd $HOME\code\repo-guard
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+3. Open a new PowerShell (or Git Bash) window.
+
+On Windows the installer writes `~\bin\repo-guard.cmd` (for PowerShell and cmd) and `~/bin/repo-guard` (for Git Bash), and adds `~\bin` to your user PATH. The shortcuts go into your PowerShell profiles. If PowerShell blocks profile scripts on your computer (execution policy `Restricted`, the Windows default), the installer tells you; allowing your own local scripts is your decision: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+
+Optional on every system: OSV-Scanner for wider package checks (https://google.github.io/osv-scanner/installation/; macOS: `brew install osv-scanner`).
 
 ### 4.2 `repo-guard scan` — check before download
 
@@ -211,7 +267,7 @@ After install, in any new terminal, `git clone …` and `gh repo clone …` firs
 - 1 → the findings are shown and you are asked "Continue with the download anyway? [y/N]";
 - 2 or 3 → nothing is downloaded.
 
-Skip once on purpose: `RG_SKIP=1 git clone …`. The shortcuts work in interactive zsh only (see §7).
+Skip once on purpose: `RG_SKIP=1 git clone …` (PowerShell: `$env:RG_SKIP=1; git clone …; $env:RG_SKIP=$null`). The shortcuts work in interactive **zsh and bash** (macOS, Linux, Git Bash on Windows) and in **PowerShell** (Windows); see §7 for what they do not cover.
 
 ### 4.4 `repo-guard sandbox` — run it and watch what it does
 
@@ -232,24 +288,45 @@ repo-guard sandbox owner/repo --offline # no internet at all
 
 `repo-guard trusted` lists them; `repo-guard trust <owner>` / `untrust <owner>`. Starting list: `thalderg` and 13 GitHub-verified organizations (anthropics, openai, google, microsoft, n8n-io, nodejs, python, vercel, docker, github, huggingface, ollama, modelcontextprotocol). **Trusted only removes the "use the sandbox" reminder; the full scan always runs.** Exact names only; look-alikes are not trusted.
 
-### 4.6 Weekly Mac scan
+### 4.6 Weekly machine scan
 
-launchd job `com.repo-guard.weekly`, Sundays at 10:00 (at the next wake-up if the Mac was asleep). It runs the six checks of §3.6 (in your home folder, `/opt/homebrew`, `/usr/local`, `/Applications`), and:
+Sundays at 10:00, or at the next start if the computer was off or asleep:
+
+| System | Runs with | Folders searched |
+|---|---|---|
+| macOS | launchd job `com.repo-guard.weekly` | home folder, `/opt/homebrew`, `/usr/local`, `/Applications`, `/usr/share` |
+| Linux | systemd user timer `repo-guard-weekly.timer`, else a cron line | home folder, `/usr/local`, `/usr/lib`, `/usr/share`, `/opt` |
+| Windows | Task Scheduler task `repo-guard weekly scan` | home folder (with AppData), `Program Files`, `Program Files (x86)` |
+
+It runs the six checks of §3.6, and:
 - **moves** what it finds to `~/.repo-guard/machine-quarantine/<date>/` with permissions removed (it does not delete: evidence is kept, and nothing is lost if it was a false alarm);
 - stops the hidden process, uninstalls the fake editor extension;
-- writes `~/security-alerts.log` (what was found, what was moved where, what to do now) and shows a macOS notification;
+- writes `~/security-alerts.log` (what was found, what was moved where, what to do now) and shows a notification (macOS: Notification Center; Linux: `notify-send` if your desktop has it; Windows: a message box);
 - logs every run (clean or not) to `~/.repo-guard/machine-scan.log`;
 - refreshes the known-bad lists and, if you enabled it, switches force-push protection back on wherever it is off.
 
 Run it now by hand: `repo-guard machine-scan` (read-only) or `repo-guard machine-scan --quarantine`.
 
-### 4.7 Force-push protection for all your repositories
+### 4.7 Force-push protection for all your repositories: you switch it
+
+repo-guard never switches it by itself the first time: **you** decide, with one command, on any system.
 
 ```bash
-repo-guard protect-repos            # shows which repositories are not protected (changes nothing)
-repo-guard protect-repos --apply    # adds the ruleset everywhere; the weekly job keeps it on and adds it to new repos
-repo-guard protect-repos --disable-all   # switches it off everywhere and stops the weekly re-check
+repo-guard protect-repos                 # STATUS: which repositories are ON and which are OFF (changes nothing)
+repo-guard protect-repos --apply         # ON everywhere; from then on the weekly job keeps it on and adds it to new repositories
+repo-guard protect-repos --disable-all   # OFF everywhere; the weekly job stops re-applying it
 ```
+
+The status looks like this:
+
+```text
+thalderg: 12 repositories (archived ones are skipped).
+ON  (force-push blocked) 0: none
+OFF (force-push allowed) 12: thalderg/business-card; thalderg/claude-skills; …
+Switch ON everywhere: repo-guard protect-repos --apply
+```
+
+Needs the GitHub CLI logged in as the owner (`gh auth login`). Archived repositories are skipped (GitHub does not allow changes to them).
 
 When **you** need a force-push on one repository:
 
@@ -276,7 +353,7 @@ An AI coding agent runs shell commands on your behalf. A **hook** is a program t
 
 ### 5.1 Claude Code
 
-Installed from `~/claude-skills/hooks/repo-guard` (`install.sh`). It adds a `PreToolUse` hook on `Bash` in `~/.claude/settings.json`, next to your existing hooks, and the `repo-guard-sandbox` skill.
+Installed from `~/claude-skills/hooks/repo-guard`: `./install.sh` on macOS and Linux, `powershell -ExecutionPolicy Bypass -File .\install.ps1` on Windows (install repo-guard first). It adds a `PreToolUse` hook on `Bash` in `~/.claude/settings.json`, next to your existing hooks, and the `repo-guard-sandbox` skill.
 
 Before every shell command, the hook checks whether it downloads code (`git clone`, `gh repo clone`, `git submodule add`, `npm/pnpm/yarn/bun install|add <pkg>`, `npx`, `bunx`, `pip install`, `uv add`, `uvx`, `pipx`, `curl … | bash`). If it does, it runs `repo-guard check-command` and decides:
 
@@ -289,7 +366,7 @@ Before every shell command, the hook checks whether it downloads code (`git clon
 
 Every other command passes untouched. Then the **skill** (`repo-guard-sandbox`) takes over: Claude explains each finding in plain words and asks "Run it in the sandbox first?". Only on your **yes** does it run `repo-guard sandbox <target>` and report what the code did, with the sandbox's limits. It never runs untrusted code outside the sandbox and never works around a block.
 
-Turn it off for one session: `REPO_GUARD_HOOK_OFF=1` in the environment. Remove: `~/claude-skills/hooks/repo-guard/uninstall.sh`.
+Turn it off for one session: `REPO_GUARD_HOOK_OFF=1` in the environment. Remove: `uninstall.sh` (Windows: `uninstall.ps1`) in the same folder. On Windows the hook entry is `"<python.exe>" "<…>/pretooluse.py"` with forward slashes, so it works whether Claude Code runs it through cmd or Git Bash; the skill is linked with a directory junction (no administrator rights needed).
 
 ### 5.2 Any other AI tool with hooks
 
@@ -312,13 +389,13 @@ To wire it into another tool:
 
 | Why | What you can do |
 |---|---|
-| Docker is not running (the check runs inside a container) | Start Docker Desktop (`open -a Docker`), wait until it is running, run the command again. |
-| The container image could not be built | Check your internet connection, then run `~/code/repo-guard/install.sh`. |
+| Docker is not running (the check runs inside a container) | macOS: start Docker Desktop (`open -a Docker`). Windows: start Docker Desktop from the Start menu. Linux: `sudo systemctl start docker`, and make sure your user may use it (`sudo usermod -aG docker $USER`, then log out and in). Wait until it is running, run the command again. |
+| The container image could not be built | Check your internet connection, then run the installer again (`install.sh`, or `install.ps1` on Windows). |
 | The repository was not found, is private, or needs a login (repo-guard downloads **without** your GitHub login, on purpose, so a malicious repository cannot use it) | Check the spelling. For a private repository you trust (yours, your team's): clone it yourself into a folder you do not open yet, then `repo-guard scan <that folder>`. |
 | No internet, or a wrong host name | Check the connection and the URL; run it again. |
 | The download timed out, or took longer than 15 minutes (very large repository, slow network) | Clone it yourself into a folder you do not open yet, then `repo-guard scan <that folder>`. |
 | The check returned no result (often: the repository is too large for the container's memory) | Run again with `--keep`; if it fails again, inspect the copy in `~/.repo-guard/quarantine/` with the commands of §3.3. |
-| Docker ran out of disk space | Free disk space for Docker in Docker Desktop (Settings → Resources). Do **not** use Docker prune commands on this Mac without checking first: they can remove data of other containers (n8n). |
+| Docker ran out of disk space | Free disk space for Docker (Docker Desktop: Settings → Resources; Linux: `docker system df` shows what uses it). Do **not** use Docker prune commands without checking first: on a machine that runs other containers (here: n8n) they can remove their data. |
 | An unexpected error | Run the same command again; if it repeats, keep the message and report it. |
 
 Two lookups can fail **without** blocking; the report says so:
@@ -343,18 +420,21 @@ Be clear about what this protects against and what it does not.
 **Downloads**
 - The shell shortcut checks, then lets `git clone` download again. In the seconds between, the repository could change (a "time-of-check to time-of-use" gap).
 - Private repositories are not downloaded by repo-guard (no credentials in the container, by design): they get code 3.
-- The shortcuts work in **interactive zsh** only. Scripts, other shells, GUI git clients (GitHub Desktop, the clone button in VS Code/Cursor) and browser downloads are **not** checked automatically: use `repo-guard scan <folder>` afterwards, before opening the folder.
+- The shortcuts work in **interactive zsh, bash and PowerShell** only. Scripts, cmd.exe, other shells, GUI git clients (GitHub Desktop, the clone button in VS Code/Cursor) and browser downloads are **not** checked automatically: use `repo-guard scan <folder>` afterwards, before opening the folder.
 
 **Sandbox**
 - Some malware detects containers and sandboxes and stays quiet (PolinRider skips hosts whose names look like sandboxes or build runners). **A quiet sandbox lowers the risk; it does not prove the code is clean.**
 - It runs the usual steps only (editor auto-tasks, install, build, test, start, dev, pip, pytest) for a limited time. Code that triggers on another action, a date, or after a long wait is not exercised.
 - It is a Linux container: macOS-only or Windows-only payloads do not run there.
 - With internet on (the default), the code can really contact its servers; it only finds fake secrets, but it uses your internet connection. Use `--offline` when in doubt (installs then fail, but connection attempts are still recorded).
-- Container isolation on a Mac is strong (Docker Desktop runs containers in a Linux virtual machine), but container escapes have existed. For very hostile code, a throwaway cloud machine (Codespaces) or a full VM is safer.
+- Container isolation on macOS and Windows is strong (Docker Desktop runs containers in a Linux virtual machine), but container escapes have existed. On **Linux with Docker Engine**, containers share your computer's kernel: isolation is weaker. For very hostile code, a throwaway cloud machine (Codespaces) or a full VM is safer.
+- On macOS and Linux the containers run under **your** user id (so the files they leave in `~/.repo-guard` stay yours), with no extra rights; on Windows under the image's own user.
 
-**Weekly Mac scan**
+**Weekly machine scan**
 - It looks only for PolinRider's known traces. It is **not** an antivirus.
 - macOS privacy protection may stop a background job from reading `~/Desktop`, `~/Documents` and `~/Downloads` unless you grant Full Disk Access to it; some Library folders are skipped on purpose.
+- Linux: a systemd user timer runs only while you are logged in (unless "linger" is on, §4.1); the notification needs a desktop with `notify-send`.
+- Windows: the advisory describes macOS and Linux traces only; the Windows checks use the same file names in Windows folders, which is an assumption. The task runs only while you are logged in, and a console window opens briefly. Temp, recycle-bin and app-package folders are skipped (the loader's temp files are checked by name).
 - Moving files stops the malware from starting again, but **cannot undo theft**: a hit means change every secret from a clean device and reinstall Node.js/npm (§3.6).
 
 **AI hooks**
@@ -366,6 +446,9 @@ Be clear about what this protects against and what it does not.
 - Protects the default branch only; one ruleset per repository (no account-wide switch on personal accounts); free on public repositories, needs a paid plan on private ones.
 - A stolen token with admin rights could switch it off; the weekly job switches it back on, but not instantly.
 
+**Windows and Linux support**
+- The Linux installer is tested by `tests/linux-test.sh` in a throwaway Ubuntu 24.04 container (without Docker inside it); the Windows installer has **not** been run on a real Windows machine yet (§9). Report anything that fails.
+
 **The tool itself**
 - repo-guard is code that runs on your machine and talks to GitHub, OSV and raw.githubusercontent.com (for the lists). Read it before trusting it: `bin/repo-guard`, `sandbox/run.sh`, `docker/*.Dockerfile`.
 - It does not replace keeping software updated (git, Node.js, your editor), two-factor authentication, and short-lived tokens.
@@ -375,16 +458,16 @@ Be clear about what this protects against and what it does not.
 | Part | Location | Undo |
 |---|---|---|
 | repo-guard code | `~/code/repo-guard` | delete the folder after `uninstall.sh` |
-| command link | `~/bin/repo-guard` | `uninstall.sh` |
-| container images | Docker: `repo-guard-scan`, `repo-guard-sandbox` | `uninstall.sh` |
-| git/gh shortcuts | one line in `~/.zshrc` (ends with `# repo-guard`); backup `~/.zshrc.bak-repo-guard` | `uninstall.sh` |
-| weekly job | `~/Library/LaunchAgents/com.repo-guard.weekly.plist` | `uninstall.sh` |
+| command | `~/bin/repo-guard` (link); Windows: `~\bin\repo-guard.cmd` and `~/bin/repo-guard` (Git Bash) | `uninstall.sh` / `uninstall.ps1` |
+| container images | Docker: `repo-guard-scan`, `repo-guard-sandbox` | `uninstall.sh` / `uninstall.ps1` |
+| git/gh shortcuts | one line ending with `# repo-guard` in `~/.zshrc` and/or `~/.bashrc`; Windows: in both PowerShell profiles (`Documents\WindowsPowerShell\…` and `Documents\PowerShell\Microsoft.PowerShell_profile.ps1`) and in `~/.bashrc` for Git Bash | `uninstall.sh` / `uninstall.ps1` |
+| weekly job | macOS: `~/Library/LaunchAgents/com.repo-guard.weekly.plist`; Linux: `~/.config/systemd/user/repo-guard-weekly.{service,timer}` or a cron line ending with `# repo-guard`; Windows: Task Scheduler task `repo-guard weekly scan` | `uninstall.sh` / `uninstall.ps1` |
 | state, reports, quarantine | `~/.repo-guard/` | delete by hand when no longer needed |
 | alerts | `~/security-alerts.log` | delete by hand |
-| Claude Code hook | entry in `~/.claude/settings.json`; script in `~/claude-skills/hooks/repo-guard/claude-code/` | `~/claude-skills/hooks/repo-guard/uninstall.sh` |
-| skill | link `~/.claude/skills/repo-guard-sandbox` | same uninstall script |
+| Claude Code hook | entry in `~/.claude/settings.json` (backup `settings.json.bak-repo-guard`); script in `~/claude-skills/hooks/repo-guard/claude-code/` | `uninstall.sh` / `uninstall.ps1` in `~/claude-skills/hooks/repo-guard` |
+| skill | link (Windows: junction) `~/.claude/skills/repo-guard-sandbox` | same uninstall script |
 | GitHub rulesets | each repository → Settings → Rules | `repo-guard protect-repos --disable-all` (before uninstalling) |
-| OSV-Scanner | Homebrew | `brew uninstall osv-scanner` |
+| OSV-Scanner (optional) | where you installed it (macOS: Homebrew) | macOS: `brew uninstall osv-scanner`; else as installed |
 
 ## 9. What was tested
 
@@ -397,6 +480,10 @@ On this Mac, 27 November 2026, with real runs:
 - the weekly scan with planted fake leftovers in a test home folder: found, moved to quarantine, alert written; a real read-only scan of this Mac: clean;
 - the Claude Code hook live: a look-alike package install was blocked before npm ran; the hook installer and uninstaller on a test home folder;
 - the git clone shortcut: a clean clone goes through, the infected repository is refused.
+
+After the Linux/Windows changes, again on this Mac (27 November 2026): the installer (run twice: one shortcut line each in `~/.zshrc` and `~/.bashrc`, launchd job reloaded); the git/gh shortcuts in new zsh and bash shells; the test repositories (bad → 2, odd → 1, clean → 0); the sandbox, now under your user id (fake stealer → 2 with all four behaviours caught; clean → 0); the weekly scan with planted traces in a test home folder (found, moved, alert written; clean afterwards); the Windows file search and quarantine names, simulated on the Mac; the new hook installer (adds one entry, keeps other hooks and settings, run twice without a duplicate; uninstall removes only its entry); the hook live (a known-bad install denied); `protect-repos` status (read only).
+
+**Linux:** `tests/linux-test.sh` is ready but has **not** been run yet (it starts a container, which you run yourself). **Windows:** not run on a Windows machine; the PowerShell scripts have not even been syntax-checked (no PowerShell on this Mac).
 
 Not tested live: the force-push protection (`protect-repos --apply` changes your GitHub repositories, so it waits for your go-ahead), the "ask" prompt in Claude Code for odd results, and the Cursor adapter (not written; §5.2 describes it).
 

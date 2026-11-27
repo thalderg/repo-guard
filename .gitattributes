@@ -1,0 +1,9 @@
+# Scripts that run in Linux containers or in bash must keep LF line ends, also in a Windows checkout
+# (Git for Windows turns LF into CRLF by default, and bash then fails on the extra \r).
+*.sh            text eol=lf
+bin/repo-guard  text eol=lf
+*.Dockerfile    text eol=lf
+*.template      text eol=lf
+*.timer         text eol=lf
+*.ps1           text eol=crlf
+*.cmd           text eol=crlf

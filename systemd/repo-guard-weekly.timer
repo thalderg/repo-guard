@@ -1,0 +1,10 @@
+[Unit]
+Description=repo-guard weekly machine scan, Sundays 10:00
+
+[Timer]
+OnCalendar=Sun *-*-* 10:00:00
+# run at the next start if the computer was off at that time
+Persistent=true
+
+[Install]
+WantedBy=timers.target

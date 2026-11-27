@@ -14,7 +14,7 @@ Commands (repo-guard <command> --help for details):
   clone-check <git clone args> used by the git/gh shortcuts before a real clone
   check-command "<shell cmd>"  used by LLM hooks: finds clones and package installs in a command
   sandbox <url|path>           runs the repo's own code in a throwaway container and reports what it does
-  machine-scan                 checks this Mac for PolinRider leftovers (weekly job)
+  machine-scan                 checks this computer for PolinRider leftovers (weekly job)
   trust / untrust / trusted    the trusted-owner list
   protect-repos                block force-pushes on the default branch of your GitHub repos
   force-push-window <repo>     owner only: open a short, logged force-push window on one repo
@@ -31,6 +31,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -44,6 +45,12 @@ CACHE, QUAR, REPORTS = STATE / "cache", STATE / "quarantine", STATE / "reports"
 TRUSTED = STATE / "trusted-owners.txt"
 ALERTS = Path(os.environ.get("REPO_GUARD_ALERTS", str(Path.home() / "security-alerts.log")))
 SCAN_IMAGE, SANDBOX_IMAGE = "repo-guard-scan", "repo-guard-sandbox"
+WINDOWS, MAC = os.name == "nt", sys.platform == "darwin"
+# Containers run as YOUR user id on macOS and Linux, so the files they write in ~/.repo-guard stay yours
+# (on Linux a container user would otherwise own them). Docker Desktop on Windows maps ownership itself.
+HOST_UID, HOST_GID = (10001, 10001) if WINDOWS else (os.getuid(), os.getgid())
+DOCKER_USER = [] if WINDOWS else ["--user", f"{HOST_UID}:{HOST_GID}"]
+INSTALLER = "install.ps1" if WINDOWS else "install.sh"
 RULESET_NAME = "repo-guard: no force-push or deletion on the default branch"
 OSM = "https://raw.githubusercontent.com/OpenSourceMalware/PolinRider/main/"
 OSM_LISTS = ["polinrider-compromised-repos-july10.csv", "polinrider-master-2026-04-11.csv",
@@ -96,7 +103,7 @@ def clone_failure(stderr):
         return ("the download timed out (slow network or a very large repository)",
                 "run it again; for a very large repository clone it yourself into a folder you do not open, then run: repo-guard scan <that folder>")
     if "no space left" in s:
-        return ("Docker ran out of disk space", "free disk space for Docker in Docker Desktop (Settings > Resources), then run it again")
+        return ("Docker ran out of disk space", "free disk space for Docker (Docker Desktop: Settings > Resources; Linux: docker system df shows what uses it), then run it again")
     return ("the download failed: " + (stderr.strip().splitlines() or ["unknown error"])[-1][:200],
             "run the same command again; if it keeps failing, run it with --keep and read the message above")
 
@@ -108,7 +115,7 @@ def read_list(path):
 
 
 def run(cmd, timeout=600, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, **kw)
 
 
 def http_json(url, data=None, timeout=20):
@@ -160,6 +167,15 @@ def trusted_owners():
 
 def docker_ok():
     return shutil.which("docker") and run(["docker", "info"], timeout=30).returncode == 0
+
+
+def docker_fix():
+    if MAC:
+        return "start Docker Desktop (open -a Docker), wait until it says it is running, then run the same command again"
+    if WINDOWS:
+        return "start Docker Desktop from the Start menu, wait until it says it is running, then run the same command again"
+    return ("start Docker (sudo systemctl start docker) and allow your user to use it (sudo usermod -aG docker $USER, "
+            "then log out and in), or start Docker Desktop for Linux; then run the same command again")
 
 
 def ensure_image(name, dockerfile):
@@ -449,14 +465,14 @@ def container_scan(target, is_url, deep=False):
     """Clone (when a URL) and read the repo inside a throwaway container. Returns (findings, host_dir)."""
     if not docker_ok():
         return [finding(3, "docker", "docker", "Docker is not running, so the repository could not be opened safely inside a container",
-                        "start Docker Desktop (open -a Docker), wait until it says it is running, then run the same command again")], None
+                        docker_fix())], None
     if not ensure_image(SCAN_IMAGE, "scan.Dockerfile"):
         return [finding(3, "docker", SCAN_IMAGE, "the scan container image could not be built (it is built once, from the internet)",
-                        "check your internet connection, then run ~/code/repo-guard/install.sh")], None
+                        f"check your internet connection, then run the installer again ({INSTALLER} in the repo-guard folder)")], None
     job = QUAR / uuid.uuid4().hex[:10]
     job.mkdir(parents=True)
     base = ["docker", "run", "--rm", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256",
-            "--memory", "1g", "-e", "GIT_TERMINAL_PROMPT=0", "-v", f"{ROOT}:/rg:ro", "-v", f"{job}:/work"]
+            "--memory", "1g", "-e", "GIT_TERMINAL_PROMPT=0", "-e", "HOME=/tmp"] + DOCKER_USER + ["-v", f"{ROOT}:/rg:ro", "-v", f"{job}:/work"]
     if is_url:
         inner = ["sh", "-c", 'git -c core.symlinks=false clone -q --no-recurse-submodules "$0" /work/repo && '
                  'python3 /rg/bin/repo-guard _inner-scan /work/repo ' + ("--deep" if deep else ""), target]
@@ -802,13 +818,14 @@ def cmd_sandbox(a):
         print(json.dumps(static, indent=2)) if a.json else print_report(static, False)
         return 2
     if not docker_ok() or not ensure_image(SANDBOX_IMAGE, "sandbox.Dockerfile"):
-        print("Docker is not running or the sandbox image could not be built.", file=sys.stderr)
+        print("Docker is not running or the sandbox image could not be built. What you can do: " + docker_fix(), file=sys.stderr)
         return 3
     out = QUAR / ("sandbox-" + uuid.uuid4().hex[:8])
     out.mkdir(parents=True)
     print(f" 2/3 running it in a throwaway container ({'no internet' if a.offline else 'internet on, fake secrets only'}), up to {a.minutes} min …", file=sys.stderr)
     cmd = ["docker", "run", "--rm", "--cap-drop", "ALL", "--cap-add", "SYS_PTRACE", "--security-opt", "no-new-privileges",
-           "--pids-limit", "512", "--memory", "2g", "--cpus", "2", "--tmpfs", "/work:exec,size=3g,uid=10001,gid=10001",
+           "--pids-limit", "512", "--memory", "2g", "--cpus", "2"] + DOCKER_USER + [
+           "--tmpfs", f"/work:exec,size=3g,uid={HOST_UID},gid={HOST_GID}", "--tmpfs", f"/home/dev:exec,size=1g,uid={HOST_UID},gid={HOST_GID}",
            "-v", f"{ROOT}:/rg:ro", "-v", f"{out}:/out", "-e", f"RG_URL={clone_url(target) if is_url else ''}"]
     if a.offline:
         cmd += ["--network", "none"]
@@ -840,13 +857,24 @@ def alert(lines):
     ALERTS.parent.mkdir(parents=True, exist_ok=True)
     with ALERTS.open("a") as f:
         f.write(f"\n=== repo-guard machine scan {datetime.datetime.now():%Y-%m-%d %H:%M} ===\n" + "\n".join(lines) + "\n")
-    if sys.platform == "darwin" and not os.environ.get("REPO_GUARD_NO_NOTIFY"):
-        run(["osascript", "-e", 'display notification "PolinRider traces found: read ~/security-alerts.log" with title "repo-guard" sound name "Basso"'])
+    if os.environ.get("REPO_GUARD_NO_NOTIFY"):
+        return
+    msg = f"PolinRider traces found: read {ALERTS}"
+    try:
+        if MAC:
+            run(["osascript", "-e", f'display notification "{msg}" with title "repo-guard" sound name "Basso"'])
+        elif WINDOWS:
+            subprocess.Popen(["powershell", "-NoProfile", "-Command", "Add-Type -AssemblyName PresentationFramework; "
+                              f"[System.Windows.MessageBox]::Show('{msg}', 'repo-guard')"])
+        elif shutil.which("notify-send"):
+            run(["notify-send", "-u", "critical", "repo-guard", msg])
+    except Exception:
+        pass
 
 
 def quarantine(p, qdir, actions):
     qdir.mkdir(parents=True, exist_ok=True)
-    dest = qdir / (str(p).strip("/").replace("/", "__"))
+    dest = qdir / re.sub(r"[\\/:]+", "__", str(p)).strip("_")
     try:
         shutil.move(str(p), str(dest))
         os.chmod(dest, 0o000)
@@ -858,7 +886,45 @@ def quarantine(p, qdir, actions):
 # Skipped by the weekly scan: caches, the Trash and folders macOS protects (scanning them pops up permission requests).
 PRUNE = ["(", "-path", "*/Library/Caches", "-o", "-path", "*/Library/Containers", "-o", "-path", "*/Library/Group Containers",
          "-o", "-path", "*/.Trash", "-o", "-path", "*/Library/Mail", "-o", "-path", "*/Library/Messages", "-o", "-path", "*/Library/Photos",
-         "-o", "-path", "*/.repo-guard", ")", "-prune", "-o"]
+         "-o", "-path", "*/.cache", "-o", "-path", "*/.local/share/Trash", "-o", "-path", "*/.repo-guard", ")", "-prune", "-o"]
+WIN_PRUNE = {"$recycle.bin", ".repo-guard", "temp", "inetcache", "packages", "windowsapps"}
+
+
+def scan_roots():
+    """(roots for npm's cli.js, roots for injected editor/Discord files) on this platform."""
+    home = Path.home()
+    if MAC:
+        return [home, Path("/opt/homebrew"), Path("/usr/local"), Path("/Applications")], [home, Path("/Applications"), Path("/usr/share")]
+    if WINDOWS:
+        pf = [Path(os.environ[k]) for k in ("ProgramFiles", "ProgramFiles(x86)") if os.environ.get(k)]
+        return [home] + pf, [home] + pf
+    return ([home, Path("/usr/local"), Path("/usr/lib/node_modules"), Path("/usr/share/nodejs"), Path("/opt")],
+            [home, Path("/usr/share"), Path("/opt"), Path("/usr/lib")])
+
+
+def find_files(roots, find_expr, pattern):
+    """Paths under roots matching: find_expr (find(1) on macOS/Linux) or the regex pattern on '/'-joined paths (Windows)."""
+    out = []
+    for root in roots:
+        if not root.exists():
+            continue
+        if not WINDOWS:
+            out += run(["find", str(root), "-xdev"] + PRUNE + find_expr + ["-print"], timeout=1800).stdout.splitlines()
+            continue
+        for d, dirs, files in os.walk(root):
+            dirs[:] = [x for x in dirs if x.lower() not in WIN_PRUNE]
+            out += [os.path.join(d, f) for f in files if re.search(pattern, (d + "/" + f).replace("\\", "/"))]
+    return out
+
+
+def processes():
+    """(pid, line) for every running process, with its full command line."""
+    if WINDOWS:
+        r = run(["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }"])
+    else:
+        r = run(["ps", "axww", "-o", "pid,ppid,lstart,command"])
+    return [(l.split()[0], l) for l in r.stdout.splitlines()[0 if WINDOWS else 1:] if l.strip()]
 
 
 def cmd_machine_scan(a):
@@ -871,51 +937,49 @@ def cmd_machine_scan(a):
         if a.quarantine:
             quarantine(p, qdir, actions)
     # 2. npm's own cli.js patched (every npm command restarts the malware)
-    roots = [home, Path("/opt/homebrew"), Path("/usr/local"), Path("/Applications")]
-    for root in roots:
-        if not root.exists():
-            continue
-        r = run(["find", str(root), "-xdev"] + PRUNE + ["-path", "*/npm/lib/cli.js", "-print"], timeout=1800)
-        for f in r.stdout.splitlines():
-            try:
-                if re.search(r"M260630A|NPM_WS_SHIM", Path(f).read_text(errors="ignore")):
-                    found.append(f"patched npm file {f}: npm and Node.js must be reinstalled")
-                    if a.quarantine:
-                        quarantine(Path(f), qdir, actions)
-            except OSError:
-                pass
+    npm_roots, app_roots = scan_roots()
+    for f in find_files(npm_roots, ["-path", "*/npm/lib/cli.js"], r"/npm/lib/cli\.js$"):
+        try:
+            if re.search(r"M260630A|NPM_WS_SHIM", Path(f).read_text(errors="ignore")):
+                found.append(f"patched npm file {f}: npm and Node.js must be reinstalled")
+                if a.quarantine:
+                    quarantine(Path(f), qdir, actions)
+        except OSError:
+            pass
     # 3. files injected next to editor and Discord startup files
-    for root in (home, Path("/Applications"), Path("/usr/share")):
-        r = run(["find", str(root), "-xdev"] + PRUNE + ["(", "-name", "*.inz.cjs", "-o", "-name", "*.inz.orig", "-o", "-name", "*.inz.tmp", ")", "-print"], timeout=1800)
-        for f in r.stdout.splitlines():
-            found.append(f"injected startup file {f}")
-            if a.quarantine:
-                quarantine(Path(f), qdir, actions)
+    for f in find_files(app_roots, ["(", "-name", "*.inz.cjs", "-o", "-name", "*.inz.orig", "-o", "-name", "*.inz.tmp", ")"],
+                        r"\.inz\.(cjs|orig|tmp)$"):
+        found.append(f"injected startup file {f}")
+        if a.quarantine:
+            quarantine(Path(f), qdir, actions)
     # 4. temporary files of the loader
-    for t in ("/tmp/tmp7A863DD1.tmp", "/tmp/tmp7A863DD6.tmp"):
-        if Path(t).exists():
+    # (/tmp is the advisory's path; the same names in this system's own temp folder are checked too)
+    for t in {Path(d) / n for d in ("/tmp", tempfile.gettempdir()) for n in ("tmp7A863DD1.tmp", "tmp7A863DD6.tmp")}:
+        if t.exists():
             found.append(f"loader temp file {t}")
             if a.quarantine:
                 quarantine(Path(t), qdir, actions)
     # 5. the hidden node process
-    ps = run(["ps", "-axww", "-o", "pid,ppid,lstart,command"]).stdout
-    for l in ps.splitlines():
+    for pid, l in processes():
         if re.search(r"_t_s|_H2|global\['r'\]=require", l) and "repo-guard" not in l:
-            pid = l.split()[0]
             found.append(f"hidden malware process: {l.strip()[:200]}")
             if a.quarantine:
-                run(["kill", "-TERM", pid])
-                time.sleep(2)
-                run(["kill", "-KILL", pid])
+                if WINDOWS:
+                    run(["taskkill", "/PID", pid, "/F"])
+                else:
+                    run(["kill", "-TERM", pid])
+                    time.sleep(2)
+                    run(["kill", "-KILL", pid])
                 actions.append(f"STOPPED process {pid}")
     # 6. the fake VS Code / Cursor extension
     for cli in ("code", "cursor"):
-        if shutil.which(cli):
-            for ext in run([cli, "--list-extensions"]).stdout.split():
+        exe = shutil.which(cli)  # the full path: on Windows this is code.cmd / cursor.cmd
+        if exe:
+            for ext in run([exe, "--list-extensions"]).stdout.split():
                 if "huntrole" in ext.lower():
                     found.append(f"malicious editor extension {ext} in {cli}")
                     if a.quarantine:
-                        run([cli, "--uninstall-extension", ext])
+                        run([exe, "--uninstall-extension", ext])
                         actions.append(f"UNINSTALLED {ext} from {cli}")
     for d in (home / ".vscode/extensions", home / ".cursor/extensions"):
         for e in d.glob("huntrole.*") if d.exists() else []:
@@ -935,7 +999,7 @@ def cmd_machine_scan(a):
         f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M} {'FOUND ' + str(len(found)) if found else 'clean'}\n")
     if found:
         lines = ["FOUND:"] + [f"  - {x}" for x in found] + ["ACTIONS:"] + [f"  - {x}" for x in (actions or ["none (run with --quarantine)"])] + [
-            "WHAT THIS MEANS: this Mac ran PolinRider. Moving the files stops it, but it may already have stolen secrets.",
+            "WHAT THIS MEANS: this computer ran PolinRider. Moving the files stops it, but it may already have stolen secrets.",
             "DO NOW, from a clean device: change your GitHub password, revoke tokens and SSH keys, npm tokens, cloud keys,",
             "every .env value and saved browser passwords; move crypto to new wallets. Reinstall Node.js and npm."]
         alert(lines)
@@ -975,7 +1039,7 @@ RULESET_BODY = {"name": RULESET_NAME, "target": "branch", "enforcement": "active
 
 def protect_all(apply, quiet=False):
     login, repos = my_repos()
-    done, missing = [], []
+    done, missing, on = [], [], []
     for r in repos:
         full = r["full_name"]
         try:
@@ -984,6 +1048,7 @@ def protect_all(apply, quiet=False):
             missing.append(f"{full}: cannot read rules ({e})")
             continue
         if rs and rs.get("enforcement") == "active":
+            on.append(full)
             continue
         if not apply:
             missing.append(full + (" (rule exists but is OFF)" if rs else ""))
@@ -997,10 +1062,15 @@ def protect_all(apply, quiet=False):
         except RuntimeError as e:
             missing.append(f"{full}: {e}")
     if not quiet:
-        print(f"{login}: {len(repos)} repositories.")
-        print(("Protected now: " + ", ".join(done)) if done else "Nothing to change.")
+        print(f"{login}: {len(repos)} repositories (archived ones are skipped).")
+        print(f"ON  (force-push blocked) {len(on)}: " + (", ".join(on) or "none"))
+        if apply:
+            print(f"Switched ON now {len(done)}: " + (", ".join(done) or "none"))
         if missing:
-            print(("Not protected yet (run with --apply): " if not apply else "Problems: ") + "; ".join(missing))
+            print(("OFF (force-push allowed) " if not apply else "PROBLEMS ") + f"{len(missing)}: " + "; ".join(missing))
+            if not apply:
+                print("Switch ON everywhere: repo-guard protect-repos --apply")
+        print("Switch OFF everywhere: repo-guard protect-repos --disable-all   ·   one force-push: repo-guard force-push-window <repo> --reason \"…\"")
     return f"force-push protection switched back on for: {', '.join(done)}" if done else ""
 
 
@@ -1025,6 +1095,20 @@ def cmd_protect(a):
     return 0
 
 
+def wait_for_enter(seconds):
+    try:
+        if WINDOWS:
+            import msvcrt
+            end = time.time() + seconds
+            while time.time() < end and not (msvcrt.kbhit() and msvcrt.getwch() in "\r\n"):
+                time.sleep(0.2)
+        else:
+            import select
+            select.select([sys.stdin], [], [], seconds)
+    except Exception:
+        time.sleep(seconds)
+
+
 def cmd_force_push_window(a):
     full = a.repo if "/" in a.repo else gh_json(["user"])["login"] + "/" + a.repo
     rs = find_ruleset(full)
@@ -1038,11 +1122,7 @@ def cmd_force_push_window(a):
         f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M} OPEN {full} for {a.minutes} min: {reason}\n")
     print(f"Force-push is ALLOWED on {full} for {a.minutes} minutes. Do it now: git push --force-with-lease")
     print("Press Enter when you are done (or wait).")
-    try:
-        import select
-        select.select([sys.stdin], [], [], a.minutes * 60)
-    except Exception:
-        time.sleep(a.minutes * 60)
+    wait_for_enter(a.minutes * 60)
     gh_json(["-X", "PUT", f"repos/{full}/rulesets/{rs['id']}"], {"enforcement": "active"})
     with log.open("a") as f:
         f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M} CLOSED {full}\n")
@@ -1093,7 +1173,7 @@ def main():
     x.add_argument("--force", action="store_true", help="run even if the static scan found known-bad code")
     x.add_argument("--keep", action="store_true")
     x.add_argument("--json", action="store_true")
-    x = s.add_parser("machine-scan", help="check this Mac for PolinRider leftovers")
+    x = s.add_parser("machine-scan", help="check this computer for PolinRider leftovers")
     x.add_argument("--quarantine", action="store_true", help="move what is found to ~/.repo-guard/machine-quarantine")
     x.add_argument("--weekly", action="store_true", help="also refresh lists and re-apply force-push protection")
     for c in ("trust", "untrust"):
